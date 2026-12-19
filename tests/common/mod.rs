@@ -37,6 +37,9 @@ for a in "$@"; do
   prev="$a"
 done
 set -- $words
+for a in "$@"; do
+  if [ "$a" = "--headed" ] && [ -f "$here/headed-fails" ]; then echo '{"success":false,"data":null,"error":"Missing X server or $DISPLAY"}'; exit 1; fi
+done
 case "$1" in
   open) echo '{"success":true,"data":{"title":"Example Domain","url":"'"$2"'"},"error":null}';;
   auth) case "$2" in

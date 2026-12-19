@@ -32,6 +32,10 @@ const DEFAULT_TIMEOUT: u64 = 60;
 const MAX_TIMEOUT: u64 = 600;
 /// The extension's own calls (status, installing Chrome is longer: see CHROME_INSTALL).
 const QUICK: Duration = Duration::from_secs(30);
+/// A visible window's start: well inside the node's 30 s for a pane's open answer, to leave time to fall back.
+const HEADED_WAIT: Duration = Duration::from_secs(15);
+/// The headless page again after a failed headed start: what's left of the node's 30 s.
+const FALLBACK_WAIT: Duration = Duration::from_secs(10);
 const CHROME_INSTALL: Duration = Duration::from_secs(900);
 /// An answer bigger than this goes back as a file, with the envelope's small parts.
 const ANSWER_MAX: usize = 512 * 1024;
@@ -1103,6 +1107,13 @@ struct SignIn {
     dir: PathBuf,
     /// agent-browser's stream for the session, on 127.0.0.1.
     port: u16,
+    /// The sign-in page it started at: a visible window opens it again.
+    start: String,
+    /// It's in a visible Chrome window on this machine (EXT-219): the person signs in there, and the pane shows no
+    /// video and offers no Control.
+    window: bool,
+    /// The window's page at the last sweep: a new one is the person at work, not idle.
+    seen: String,
     last: u64,
     control: signin::Control,
     stream: Option<Arc<Stream>>,
@@ -1268,20 +1279,7 @@ fn credentials_sign_in(x: &Ext, req: &CredentialsSignInRequest) -> anyhow::Resul
     let dir = x.state().join("signins").join(&session);
     private_dir(&dir)?;
     std::fs::write(dir.join("session"), &session)?;
-    let started = (|| {
-        signin_call(x, &session, &["open", start], Duration::from_secs(90))?;
-        let mut status = signin_call(x, &session, &["stream", "status"], QUICK)?;
-        if status["data"]["enabled"] != true {
-            signin_call(x, &session, &["stream", "enable"], QUICK)?;
-            status = signin_call(x, &session, &["stream", "status"], QUICK)?;
-        }
-        status["data"]["port"]
-            .as_u64()
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|p| *p > 0)
-            .context("agent-browser gave the sign-in no stream port")
-    })();
-    let port = match started {
+    let port = match signin_launch(x, &session, start, Duration::from_secs(90)) {
         Ok(p) => p,
         Err(e) => {
             let _ = signin_call(x, &session, &["close"], QUICK);
@@ -1295,6 +1293,9 @@ fn credentials_sign_in(x: &Ext, req: &CredentialsSignInRequest) -> anyhow::Resul
         person,
         dir,
         port,
+        start: start.to_string(),
+        window: false,
+        seen: String::new(),
         last: now(),
         control: signin::Control::default(),
         stream: None,
@@ -1303,6 +1304,58 @@ fn credentials_sign_in(x: &Ext, req: &CredentialsSignInRequest) -> anyhow::Resul
     lock(&x.signins).insert(id, s);
     x.h.log(format!("{session}: started"));
     Ok(answer)
+}
+
+/// The sign-in's page opened headless in its session, with its stream on: the stream's port.
+fn signin_launch(x: &Ext, session: &str, start: &str, wait: Duration) -> anyhow::Result<u16> {
+    signin_call(x, session, &["open", start], wait)?;
+    let mut status = signin_call(x, session, &["stream", "status"], QUICK)?;
+    if status["data"]["enabled"] != true {
+        signin_call(x, session, &["stream", "enable"], QUICK)?;
+        status = signin_call(x, session, &["stream", "status"], QUICK)?;
+    }
+    status["data"]["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .context("agent-browser gave the sign-in no stream port")
+}
+
+/// EXT-219: the sign-in moved to a visible Chrome window on this machine, for a person whose app runs here. Its
+/// headless browser closes and the sign-in page opens again headed. This is the person's own window on their own
+/// screen, so the "Visible window" setting (which is about agents' runs) doesn't gate it. A headed start that fails
+/// (no display) opens it headless again, with its stream: Ok(false), and the pane stays today's video and Control.
+fn signin_window(x: &Ext, id: &str) -> anyhow::Result<bool> {
+    let (session, start, stream) = {
+        let mut open = lock(&x.signins);
+        let s = open.get_mut(id).context("the sign-in has ended")?;
+        if s.window {
+            return Ok(true);
+        }
+        (s.session.clone(), s.start.clone(), s.stream.take())
+    };
+    if let Some(st) = stream {
+        st.stop.store(true, Ordering::SeqCst);
+    }
+    let _ = signin_call(x, &session, &["close"], QUICK);
+    match signin_call(x, &session, &["open", start.as_str(), "--headed"], HEADED_WAIT) {
+        Ok(_) => {
+            if let Some(s) = lock(&x.signins).get_mut(id) {
+                s.window = true;
+            }
+            x.h.log(format!("{session}: opened in a visible Chrome window on this machine, for its person"));
+            Ok(true)
+        }
+        Err(e) => {
+            x.h.log(format!("{session}: no visible window ({e:#}): back to the pane"));
+            let _ = signin_call(x, &session, &["close"], QUICK);
+            let port = signin_launch(x, &session, &start, FALLBACK_WAIT).context("opening the sign-in again")?;
+            if let Some(s) = lock(&x.signins).get_mut(id) {
+                s.port = port;
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// `credentials.code` "save": the session's cookies and storage, with the origin it's on, as the login's record. The
@@ -1364,8 +1417,21 @@ fn sweep_secs() -> u64 {
     std::env::var("POINTMAN_BROWSER_SWEEP_SECS").ok().and_then(|s| s.parse().ok()).filter(|s| *s > 0).unwrap_or(60)
 }
 
-/// Sign-ins untouched for 15 minutes end.
+/// Sign-ins untouched for 15 minutes end. A window's pane sees none of what the person does in it, so a new page in
+/// the window counts as their touch.
 fn signin_sweep(x: &Ext) {
+    let windows: Vec<(String, String)> =
+        lock(&x.signins).iter().filter(|(_, s)| s.window).map(|(id, s)| (id.clone(), s.session.clone())).collect();
+    for (id, session) in windows {
+        let Ok(page) = signin_call(x, &session, &["get", "url"], QUICK) else { continue };
+        let url = page["data"]["url"].as_str().unwrap_or_default().to_string();
+        if let Some(s) = lock(&x.signins).get_mut(&id) {
+            if s.seen != url {
+                s.seen = url;
+                s.last = now();
+            }
+        }
+    }
     let idle: Vec<String> = lock(&x.signins)
         .iter()
         .filter(|(_, s)| now().saturating_sub(s.last) >= idle_secs())
@@ -1398,6 +1464,9 @@ fn signin_stream(x: &Ext, id: &str) -> anyhow::Result<Arc<Stream>> {
     let (port, pane) = {
         let open = lock(&x.signins);
         let s = open.get(id).context("the sign-in has ended")?;
+        if s.window {
+            bail!("this sign-in is in a Chrome window on {}: sign in there", x.h.machine());
+        }
         if let Some(st) = s.stream.as_ref().filter(|st| st.live()) {
             return Ok(st.clone());
         }
@@ -1446,6 +1515,15 @@ fn signin_open(x: &Arc<Ext>, pane: &Pane) -> anyhow::Result<PaneOpenResponse> {
         if !same_person(&s.person, &viewer) {
             return Err(Refused::new("this sign-in is someone else's").into());
         }
+        // EXT-219: in a window, a pane that didn't ask for one (another device's) is refused: it never replaces the
+        // window's pane, whose Save and Cancel stay, and its close can't end the sign-in under the person
+        if s.window && pane.target()["window"] != true {
+            return Err(Refused::new(format!(
+                "this sign-in is in a Chrome window on {}: sign in there",
+                x.h.machine()
+            ))
+            .into());
+        }
         if let Some(old) = s.pane.replace(pane.clone()) {
             old.close("opened again");
         }
@@ -1454,12 +1532,14 @@ fn signin_open(x: &Arc<Ext>, pane: &Pane) -> anyhow::Result<PaneOpenResponse> {
         }
         s.last = now();
     }
+    // EXT-219: asked from an app on this machine, it moves to a visible window
+    let window = pane.target()["window"] == true && signin_window(x, &id)?;
     let (xv, iv) = (x.clone(), id.clone());
     pane.on_viewers(move |_: &Pane, attached: u64| -> anyhow::Result<()> {
         if let Some(s) = lock(&xv.signins).get_mut(&iv) {
             s.last = now();
         }
-        if attached > 0 {
+        if attached > 0 && !lock(&xv.signins).get(&iv).is_some_and(|s| s.window) {
             signin_stream(&xv, &iv)?;
         } else {
             signin_quiet(&xv, &iv, 0);
@@ -1529,11 +1609,12 @@ fn signin_open(x: &Arc<Ext>, pane: &Pane) -> anyhow::Result<PaneOpenResponse> {
         }
     });
     let site = lock(&x.signins).get(&id).map(|s| s.site.clone()).unwrap_or_default();
-    Ok(signin_opening(&site))
+    Ok(signin_opening(&site, window))
 }
 
-/// What the `signin` pane opens with: the page's size and rate, and `control`, so the apps offer Control on it.
-fn signin_opening(site: &str) -> PaneOpenResponse {
+/// What the `signin` pane opens with: the page's size and rate, and `control`, so the apps offer Control on it. In a
+/// visible window (EXT-219) it's without `control`: the apps say to sign in in the window instead.
+fn signin_opening(site: &str, window: bool) -> PaneOpenResponse {
     let video = Video {
         codec: video::Codec::CODEC_MJPEG.into(),
         width: signin::VIEWPORT.0 as i32,
@@ -1542,7 +1623,7 @@ fn signin_opening(site: &str) -> PaneOpenResponse {
         ..Default::default()
     };
     let mut answer = PaneOpenResponse::video(video).titled(&format!("Sign in to {site}"));
-    answer.control = Some(true);
+    answer.control = (!window).then_some(true);
     answer
 }
 
@@ -1754,9 +1835,12 @@ mod tests {
 
     #[test]
     fn the_sign_in_pane_is_one_people_may_control() {
-        let a = signin_opening("stage.example.dev");
+        let a = signin_opening("stage.example.dev", false);
         assert_eq!(a.control, Some(true));
         assert_eq!(a.title.as_deref(), Some("Sign in to stage.example.dev"));
+        let w = signin_opening("stage.example.dev", true);
+        assert_eq!(w.control, None, "in a visible window: no Control, and the apps say to sign in there");
+        assert!(w.first.is_some(), "still a video pane, as its manifest says");
     }
 
     #[test]

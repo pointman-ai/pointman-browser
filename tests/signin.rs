@@ -250,3 +250,161 @@ fn all_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         }
     }
 }
+
+// ------------------------------------------------------------------ a visible window on this machine (EXT-219)
+
+fn headed(fake: &Fake) -> Vec<FakeCall> {
+    fake.calls_of("open").into_iter().filter(|c| c.args.iter().any(|a| a == "--headed")).collect()
+}
+
+fn ended(node: &StandIn, id: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while signin_dir(node, id).exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !signin_dir(node, id).exists()
+}
+
+#[test]
+fn a_pane_asking_for_a_window_opens_the_page_headed_with_no_video_or_control() {
+    let fake = Fake::new();
+    let stream = FakeStream::start(&fake);
+    let node = node(&fake, json!({}));
+    sign_in(&node, "sin_w1", Some("https://stage.example.dev/login")).unwrap();
+    let pane = node.open_pane("signin", json!({"session": "sin_w1", "window": true})).unwrap();
+    assert!(pane.video().is_some(), "still the manifest's video pane");
+    assert_eq!(pane.title().as_deref(), Some("Sign in to stage.example.dev"));
+    // the headless browser closed, then the page opened again headed, in the same session
+    let words: Vec<String> = fake.calls().iter().map(|c| c.word()).collect();
+    assert_eq!(words.iter().filter(|w| *w == "close").count(), 1, "{words:?}");
+    let h = headed(&fake);
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].flag("--session").as_deref(), Some("signin-sin_w1"));
+    assert!(h[0].args.iter().any(|a| a == "https://stage.example.dev/login"), "{:?}", h[0].args);
+    let close_at = words.iter().position(|w| w == "close").unwrap();
+    let headed_at = fake.calls().iter().position(|c| c.args.iter().any(|a| a == "--headed")).unwrap();
+    assert!(close_at < headed_at, "closed before it opened headed: {words:?}");
+
+    // watched: no frames are made; under a grant, input is still refused (the person types in the window)
+    pane.viewers(1).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(stream.connections.load(std::sync::atomic::Ordering::SeqCst), 0, "no stream for a window");
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
+    pane.control(Some(until), "james", "MacBook Pro").unwrap();
+    let e = pane.control_input(json!({"kind": "text", "text": "hi"})).unwrap_err();
+    assert!(format!("{e:#}").contains("Chrome window"), "{e:#}");
+    assert_eq!(stream.connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_second_pane_without_window_is_refused_and_the_window_keeps_its_pane() {
+    let fake = Fake::new();
+    let stream = FakeStream::start(&fake);
+    let node = node(&fake, json!({}));
+    sign_in(&node, "sin_w2", Some("https://stage.example.dev/login")).unwrap();
+    let mac = node.open_pane("signin", json!({"session": "sin_w2", "window": true})).unwrap();
+    let calls = fake.calls().len();
+    // the iPhone opens it too, with no window: refused, saying where to sign in, and nothing closed or opened again
+    let e = node.open_pane("signin", json!({"session": "sin_w2"})).err().expect("refused");
+    assert!(format!("{e:#}").contains("in a Chrome window on testbox: sign in there"), "{e:#}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fake.calls().len(), calls, "the window wasn't touched: {:?}", fake.calls());
+    assert_eq!(stream.connections.load(std::sync::atomic::Ordering::SeqCst), 0, "no video for anyone");
+    // the Mac's pane is still the sign-in's: Save works there, and seals the window's session
+    assert!(signin_dir(&node, "sin_w2").is_dir(), "the sign-in goes on");
+    mac.viewers(1).unwrap();
+    std::fs::write(fake.dir.path().join("page.url"), "https://stage.example.dev/home").unwrap();
+    save(&node, "sin_w2", "save").unwrap();
+    assert!(ended(&node, "sin_w2"));
+    assert_eq!(headed(&fake).len(), 1, "one window, ever");
+}
+
+#[test]
+fn save_seals_the_windows_session_and_closes_it() {
+    let fake = Fake::new();
+    let _stream = FakeStream::start(&fake);
+    let node = node(&fake, json!({}));
+    sign_in(&node, "sin_w3", Some("https://stage.example.dev/login")).unwrap();
+    let _pane = node.open_pane("signin", json!({"session": "sin_w3", "window": true})).unwrap();
+    std::fs::write(fake.dir.path().join("page.url"), "https://stage.example.dev/home").unwrap();
+    let saved = save(&node, "sin_w3", "save").unwrap();
+    let value: Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
+    assert_eq!(value["vars"]["URL"], "https://stage.example.dev");
+    assert!(value["vars"]["STATE"].as_str().unwrap().contains("cookie-v4lue-1"));
+    let states = fake.calls_of("state");
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].flag("--session").as_deref(), Some("signin-sin_w3"), "the headed session's state");
+    // one close for the headless browser, one for the window
+    assert_eq!(sessions_of(&fake, "close"), ["signin-sin_w3", "signin-sin_w3"]);
+    assert!(ended(&node, "sin_w3"));
+}
+
+#[test]
+fn cancel_closes_the_window_and_seals_nothing() {
+    let fake = Fake::new();
+    let _stream = FakeStream::start(&fake);
+    let node = node(&fake, json!({}));
+    sign_in(&node, "sin_w4", Some("https://stage.example.dev/login")).unwrap();
+    let pane = node.open_pane("signin", json!({"session": "sin_w4", "window": true})).unwrap();
+    pane.close("closed").unwrap();
+    assert!(ended(&node, "sin_w4"));
+    assert_eq!(sessions_of(&fake, "close"), ["signin-sin_w4", "signin-sin_w4"], "the window closed too");
+    assert!(fake.calls_of("state").is_empty(), "nothing saved");
+    assert!(save(&node, "sin_w4", "save").unwrap_err().contains("has ended"));
+}
+
+#[test]
+fn a_headed_start_that_fails_falls_back_to_the_pane_with_control() {
+    let fake = Fake::new();
+    let stream = FakeStream::start(&fake);
+    let node = node(&fake, json!({}));
+    std::fs::write(fake.dir.path().join("headed-fails"), "").unwrap();
+    sign_in(&node, "sin_w5", Some("https://stage.example.dev/login")).unwrap();
+    let pane = node.open_pane("signin", json!({"session": "sin_w5", "window": true})).unwrap();
+    assert_eq!(headed(&fake).len(), 1, "it tried");
+    let opens = fake.calls_of("open");
+    assert_eq!(opens.len(), 3, "headless, headed (failed), headless again: {opens:?}");
+    assert!(!opens[2].args.iter().any(|a| a == "--headed"));
+    // today's pane: frames while watched, input under a grant
+    pane.viewers(1).unwrap();
+    pane.wait(Duration::from_secs(5), |p| p.frame_count() > 0).unwrap();
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
+    pane.control(Some(until), "james", "MacBook Pro").unwrap();
+    pane.control_input(json!({"kind": "text", "text": "hi"})).unwrap();
+    assert_eq!(stream.wait_inputs(2).len(), 2);
+}
+
+#[test]
+fn a_window_whose_page_moves_isnt_idle() {
+    let fake = Fake::new();
+    let _stream = FakeStream::start(&fake);
+    let home = tempfile::tempdir().unwrap();
+    let node = StandIn::new(ROOT)
+        .env("HOME", home.path().to_str().unwrap())
+        .roots([fake.dir.path().to_path_buf()])
+        .binary(env!("CARGO_BIN_EXE_browser"))
+        .machine("testbox")
+        .env("POINTMAN_BROWSER_CLI", fake.path())
+        .env("POINTMAN_BROWSER_SIGNIN_IDLE_SECS", "3")
+        .env("POINTMAN_BROWSER_SWEEP_SECS", "1")
+        .start()
+        .unwrap();
+    sign_in(&node, "sin_w6", Some("https://stage.example.dev/login")).unwrap();
+    let _pane = node.open_pane("signin", json!({"session": "sin_w6", "window": true})).unwrap();
+    // the person works in the window for 6 s, past the idle time: a new page every 400 ms
+    let url = fake.dir.path().join("page.url");
+    let t = std::time::Instant::now();
+    let mut n = 0;
+    while t.elapsed() < Duration::from_secs(6) {
+        n += 1;
+        std::fs::write(&url, format!("https://stage.example.dev/step{n}")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert!(signin_dir(&node, "sin_w6").is_dir(), "still open while its page moves");
+    // then nothing: it ends
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while signin_dir(&node, "sin_w6").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!signin_dir(&node, "sin_w6").exists(), "ended once it sat still");
+}
