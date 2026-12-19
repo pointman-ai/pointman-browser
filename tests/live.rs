@@ -210,7 +210,8 @@ mod grid_live {
     /// agent-browser itself, in the extension's own home and sockets, on the sign-in's session.
     fn ab(id: &str, args: &[&str]) -> Value {
         use sha2::{Digest, Sha256};
-        let st = state();
+        // The stand-in keeps the extension's state in `<state_dir>/extensions/<id>`: the install and the socket hash are there.
+        let st = state().join("extensions").join("browser");
         let bin = browser::install::installed(&st).expect("agent-browser installed by the sign-in");
         let sock = format!("/tmp/pbr-{}", &format!("{:x}", Sha256::digest(st.to_string_lossy().as_bytes()))[..8]);
         let mut cmd = std::process::Command::new(bin);
