@@ -226,6 +226,27 @@ mod grid_live {
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&out.stdout)}))
     }
 
+    /// One frame's metadata straight from the sign-in's stream: the size the extension scales clicks by.
+    fn stream_meta(id: &str) -> Value {
+        let port = ab(id, &["stream", "status"])["data"]["port"].as_u64().unwrap_or(0) as u16;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(tcp) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
+            return json!({"error": format!("no stream on port {port}")});
+        };
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let Ok((mut ws, _)) = tungstenite::client::client(format!("ws://127.0.0.1:{port}/?maxFps=10"), tcp) else {
+            return json!({"error": "no handshake"});
+        };
+        for _ in 0..50 {
+            let Ok(tungstenite::Message::Text(t)) = ws.read() else { continue };
+            let v: Value = serde_json::from_str(t.as_str()).unwrap_or_default();
+            if v["type"] == "frame" {
+                return v["metadata"].clone();
+            }
+        }
+        json!({"error": "no frame"})
+    }
+
     /// A page expression's value, written by the page as JSON.
     fn js(id: &str, expr: &str) -> Value {
         let got = ab(id, &["eval", &format!("JSON.stringify({expr})")]);
@@ -355,7 +376,8 @@ mod grid_live {
         let shot = still(&pane, "r04-corners");
         // The picture the apps click on: a page shorter than its frame metadata says shows here.
         let frame = pane.video_frames().last().map(|f| format!("{}x{}", f.width, f.height)).unwrap_or_default();
-        evidence("r04", format!("page {size}, frame {frame}: {landed:?}; still {shot}"));
+        let meta = stream_meta("gl4");
+        evidence("r04", format!("page {size}, frame {frame}, metadata {meta}: {landed:?}; still {shot}"));
         for (id, got) in &landed {
             assert_eq!(got, id, "a click on #{id} focused {got}");
         }
