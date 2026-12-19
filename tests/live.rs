@@ -353,7 +353,9 @@ mod grid_live {
             landed.push((id, js("gl4", "document.activeElement.id")));
         }
         let shot = still(&pane, "r04-corners");
-        evidence("r04", format!("page {size}: {landed:?}; still {shot}"));
+        // The picture the apps click on: a page shorter than its frame metadata says shows here.
+        let frame = pane.video_frames().last().map(|f| format!("{}x{}", f.width, f.height)).unwrap_or_default();
+        evidence("r04", format!("page {size}, frame {frame}: {landed:?}; still {shot}"));
         for (id, got) in &landed {
             assert_eq!(got, id, "a click on #{id} focused {got}");
         }
