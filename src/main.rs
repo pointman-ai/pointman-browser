@@ -34,6 +34,8 @@ const MAX_TIMEOUT: u64 = 600;
 const QUICK: Duration = Duration::from_secs(30);
 /// A visible window's start: well inside the node's 30 s for a pane's open answer, to leave time to fall back.
 const HEADED_WAIT: Duration = Duration::from_secs(15);
+/// The headless page again after a failed headed start: what's left of the node's 30 s.
+const FALLBACK_WAIT: Duration = Duration::from_secs(10);
 const CHROME_INSTALL: Duration = Duration::from_secs(900);
 /// An answer bigger than this goes back as a file, with the envelope's small parts.
 const ANSWER_MAX: usize = 512 * 1024;
@@ -1277,7 +1279,7 @@ fn credentials_sign_in(x: &Ext, req: &CredentialsSignInRequest) -> anyhow::Resul
     let dir = x.state().join("signins").join(&session);
     private_dir(&dir)?;
     std::fs::write(dir.join("session"), &session)?;
-    let port = match signin_launch(x, &session, start) {
+    let port = match signin_launch(x, &session, start, Duration::from_secs(90)) {
         Ok(p) => p,
         Err(e) => {
             let _ = signin_call(x, &session, &["close"], QUICK);
@@ -1305,8 +1307,8 @@ fn credentials_sign_in(x: &Ext, req: &CredentialsSignInRequest) -> anyhow::Resul
 }
 
 /// The sign-in's page opened headless in its session, with its stream on: the stream's port.
-fn signin_launch(x: &Ext, session: &str, start: &str) -> anyhow::Result<u16> {
-    signin_call(x, session, &["open", start], Duration::from_secs(90))?;
+fn signin_launch(x: &Ext, session: &str, start: &str, wait: Duration) -> anyhow::Result<u16> {
+    signin_call(x, session, &["open", start], wait)?;
     let mut status = signin_call(x, session, &["stream", "status"], QUICK)?;
     if status["data"]["enabled"] != true {
         signin_call(x, session, &["stream", "enable"], QUICK)?;
@@ -1347,7 +1349,7 @@ fn signin_window(x: &Ext, id: &str) -> anyhow::Result<bool> {
         Err(e) => {
             x.h.log(format!("{session}: no visible window ({e:#}): back to the pane"));
             let _ = signin_call(x, &session, &["close"], QUICK);
-            let port = signin_launch(x, &session, &start).context("opening the sign-in again")?;
+            let port = signin_launch(x, &session, &start, FALLBACK_WAIT).context("opening the sign-in again")?;
             if let Some(s) = lock(&x.signins).get_mut(id) {
                 s.port = port;
             }
@@ -1513,6 +1515,15 @@ fn signin_open(x: &Arc<Ext>, pane: &Pane) -> anyhow::Result<PaneOpenResponse> {
         if !same_person(&s.person, &viewer) {
             return Err(Refused::new("this sign-in is someone else's").into());
         }
+        // EXT-219: in a window, a pane that didn't ask for one (another device's) is refused: it never replaces the
+        // window's pane, whose Save and Cancel stay, and its close can't end the sign-in under the person
+        if s.window && pane.target()["window"] != true {
+            return Err(Refused::new(format!(
+                "this sign-in is in a Chrome window on {}: sign in there",
+                x.h.machine()
+            ))
+            .into());
+        }
         if let Some(old) = s.pane.replace(pane.clone()) {
             old.close("opened again");
         }
@@ -1521,13 +1532,8 @@ fn signin_open(x: &Arc<Ext>, pane: &Pane) -> anyhow::Result<PaneOpenResponse> {
         }
         s.last = now();
     }
-    // EXT-219: asked from an app on this machine, it moves to a visible window; once there, every pane on it (another
-    // device's too) shows the same, and the window stays
-    let window = if pane.target()["window"] == true {
-        signin_window(x, &id)?
-    } else {
-        lock(&x.signins).get(&id).is_some_and(|s| s.window)
-    };
+    // EXT-219: asked from an app on this machine, it moves to a visible window
+    let window = pane.target()["window"] == true && signin_window(x, &id)?;
     let (xv, iv) = (x.clone(), id.clone());
     pane.on_viewers(move |_: &Pane, attached: u64| -> anyhow::Result<()> {
         if let Some(s) = lock(&xv.signins).get_mut(&iv) {

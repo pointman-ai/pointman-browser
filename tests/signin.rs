@@ -297,28 +297,26 @@ fn a_pane_asking_for_a_window_opens_the_page_headed_with_no_video_or_control() {
 }
 
 #[test]
-fn a_second_pane_without_window_keeps_the_window_open() {
+fn a_second_pane_without_window_is_refused_and_the_window_keeps_its_pane() {
     let fake = Fake::new();
     let stream = FakeStream::start(&fake);
     let node = node(&fake, json!({}));
     sign_in(&node, "sin_w2", Some("https://stage.example.dev/login")).unwrap();
-    let _mac = node.open_pane("signin", json!({"session": "sin_w2", "window": true})).unwrap();
+    let mac = node.open_pane("signin", json!({"session": "sin_w2", "window": true})).unwrap();
     let calls = fake.calls().len();
-    // the iPhone opens it too, with no window: the same session, nothing closed or opened again
-    let phone = node.open_pane("signin", json!({"session": "sin_w2"})).unwrap();
-    assert!(phone.video().is_some());
+    // the iPhone opens it too, with no window: refused, saying where to sign in, and nothing closed or opened again
+    let e = node.open_pane("signin", json!({"session": "sin_w2"})).err().expect("refused");
+    assert!(format!("{e:#}").contains("in a Chrome window on testbox: sign in there"), "{e:#}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(fake.calls().len(), calls, "the window wasn't touched: {:?}", fake.calls());
+    assert_eq!(stream.connections.load(std::sync::atomic::Ordering::SeqCst), 0, "no video for anyone");
+    // the Mac's pane is still the sign-in's: Save works there, and seals the window's session
     assert!(signin_dir(&node, "sin_w2").is_dir(), "the sign-in goes on");
-    phone.viewers(1).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(stream.connections.load(std::sync::atomic::Ordering::SeqCst), 0, "the phone gets no video either");
-    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
-    phone.control(Some(until), "james", "iPhone").unwrap();
-    assert!(phone.control_input(json!({"kind": "text", "text": "x"})).is_err(), "and no Control");
-    // asked for a window again: still the one window
-    let _again = node.open_pane("signin", json!({"session": "sin_w2", "window": true})).unwrap();
-    assert_eq!(headed(&fake).len(), 1);
+    mac.viewers(1).unwrap();
+    std::fs::write(fake.dir.path().join("page.url"), "https://stage.example.dev/home").unwrap();
+    save(&node, "sin_w2", "save").unwrap();
+    assert!(ended(&node, "sin_w2"));
+    assert_eq!(headed(&fake).len(), 1, "one window, ever");
 }
 
 #[test]

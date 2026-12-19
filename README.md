@@ -102,8 +102,8 @@ For sites a form can't sign in to (codes, SSO, emailed links): the form's Sign-i
 6. **A window on the app's own machine (EXT-219):** a pane opened with `"window": true` in its target (the Mac app
    sends it when the sign-in's machine is the one it runs on) moves the sign-in to a visible Chrome window there:
    the headless browser closes and `start` opens again `--headed`, in the same session. The pane answers video
-   without `control` and sends no frames, so the apps say to sign in in the window; any later pane on it (another
-   device's) gets the same, and the window stays. The "Visible window" setting doesn't apply: it's the person's own
+   without `control` and sends no frames, so the apps say to sign in in the window. A later pane without `window` (another
+   device's) is refused with where to sign in, so the window and its pane's Save and Cancel stay. The "Visible window" setting doesn't apply: it's the person's own
    window on their own screen. A headed start that fails (no display) opens `start` headless again, and the pane is
    the video and Control above. Save and the pane's close act on the window's session as on any other; a new page
    in the window counts as activity for the idle time below.
