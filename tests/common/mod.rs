@@ -23,6 +23,7 @@ here=$(dirname "$0")
   echo "sockets=${AGENT_BROWSER_SOCKET_DIR-<none>}"
   echo "chrome=${AGENT_BROWSER_EXECUTABLE_PATH-<none>}"
   echo "leak=${AGENT_BROWSER_SESSION-<none>}"
+  echo "headed=${AGENT_BROWSER_HEADED-<none>}"
   for a in "$@"; do echo "arg=$a"; done
 } >> "$here/calls.log"
 prev=""
@@ -31,8 +32,9 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$1" = "--version" ]; then echo "agent-browser 9.9.9"; exit 0; fi
-words=""; prev=""
+words=""; prev=""; sess=""
 for a in "$@"; do
+  if [ "$prev" = "--session" ]; then sess="$a"; fi
   case "$prev" in --session|--config) ;; *) case "$a" in --session|--json|--config) ;; *) words="$words $a";; esac;; esac
   prev="$a"
 done
@@ -66,7 +68,7 @@ case "$1" in
   get) if [ -f "$here/page.url" ]; then u=$(cat "$here/page.url"); else u="https://staging.example/"; fi
     echo '{"success":true,"data":{"url":"'"$u"'"},"error":null}';;
   session) echo '{"success":true,"data":{"sessions":["patchbay","deskprobe"]}}';;
-  stream) p=$(cat "$here/stream.port" 2>/dev/null || echo 9)
+  stream) p=$(cat "$here/stream.port.$sess" 2>/dev/null || cat "$here/stream.port" 2>/dev/null || echo 9)
     echo '{"success":true,"data":{"enabled":true,"port":'"$p"',"connected":true,"screencasting":false},"error":null}';;
   state) case "$2" in
     save) if [ -f "$here/state.src" ]; then cp "$here/state.src" "$3"; else echo '{"cookies":[{"name":"sid","value":"cookie-v4lue-1","domain":"stage.example.dev"}],"origins":[]}' > "$3"; fi
@@ -149,6 +151,8 @@ pub struct FakeCall {
     pub sockets: String,
     pub chrome: String,
     pub leak: String,
+    /// AGENT_BROWSER_HEADED as the call had it
+    pub headed: String,
     pub args: Vec<String>,
 }
 
@@ -190,6 +194,7 @@ pub fn calls_in(log: &Path) -> Vec<FakeCall> {
                 Some(("sockets", v)) => c.sockets = v.into(),
                 Some(("chrome", v)) => c.chrome = v.into(),
                 Some(("leak", v)) => c.leak = v.into(),
+                Some(("headed", v)) => c.headed = v.into(),
                 Some(("arg", v)) => c.args.push(v.into()),
                 _ => {}
             }
@@ -267,10 +272,20 @@ pub fn tiny_jpeg() -> Vec<u8> {
 
 impl FakeStream {
     pub fn start(fake: &Fake) -> FakeStream {
+        Self::start_with(fake, None, (1280, 720))
+    }
+
+    /// One session's own stream (`signin-<id>`: the fake answers its `stream status` with this port), its frames
+    /// saying the page is `device` CSS pixels big.
+    pub fn start_with(fake: &Fake, session: Option<&str>, device: (u32, u32)) -> FakeStream {
         use base64::Engine as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::fs::write(fake.dir.path().join("stream.port"), port.to_string()).unwrap();
+        let file = match session {
+            Some(s) => format!("stream.port.{s}"),
+            None => "stream.port".to_string(),
+        };
+        std::fs::write(fake.dir.path().join(file), port.to_string()).unwrap();
         let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (g, n) = (got.clone(), connections.clone());
@@ -283,7 +298,7 @@ impl FakeStream {
                     ws.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
                     let data = base64::engine::general_purpose::STANDARD.encode(tiny_jpeg());
                     let frame = serde_json::json!({"type": "frame", "seq": 1, "data": data,
-                        "metadata": {"deviceWidth": 1280, "deviceHeight": 720, "timestamp": 1785038682238u64}});
+                        "metadata": {"deviceWidth": device.0, "deviceHeight": device.1, "timestamp": 1785038682238u64}});
                     loop {
                         if ws.send(tungstenite::Message::text(frame.to_string())).is_err() {
                             return;
@@ -313,11 +328,21 @@ impl FakeStream {
     }
 
     /// Waits up to 5 s for `n` inputs.
+    /// The inputs once at least `n` are in and no more come for 150 ms: a count set too low shows as a wrong
+    /// answer every time, not as one that depends on how fast the rest arrive.
     pub fn wait_inputs(&self, n: usize) -> Vec<Value> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while self.inputs().len() < n && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        self.inputs()
+        let mut seen = self.inputs().len();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let now = self.inputs().len();
+            if now == seen || std::time::Instant::now() >= deadline {
+                return self.inputs();
+            }
+            seen = now;
+        }
     }
 }

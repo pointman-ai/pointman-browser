@@ -161,3 +161,302 @@ fn signs_in_from_the_pane_and_a_run_uses_it() {
     assert!(len.to_string().contains("15"), "the value went in whole: {len}");
     run(json!(["close"]), "form");
 }
+
+// ------------------------------------------------------------------ EXT-219's grid on a real Chrome
+//
+// `scripts/signin-grid.sh --live` on nixos (never mac-m4): the grid's rows that a real page can show, each a
+// `grid_live_rNN_…` test. Input goes in as the node passes it (pane.control, pane.input) and is checked in the page
+// itself, with agent-browser's own `eval` in the sign-in's session. Stills of the pane go to $GRID_OUT. The state
+// folder is $GRID_STATE (one throwaway folder for every row, so agent-browser installs once): delete it after.
+
+mod grid_live {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use pointman_extension::testing::{PaneView, StandIn};
+    use serde_json::{json, Value};
+
+    fn state() -> PathBuf {
+        let p = std::env::var("GRID_STATE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("pb-grid-live"));
+        std::fs::create_dir_all(&p).unwrap();
+        p.canonicalize().unwrap()
+    }
+
+    fn chrome() -> String {
+        std::env::var("LIVE_CHROME").unwrap_or_default()
+    }
+
+    fn node() -> StandIn {
+        let settings = if chrome().is_empty() { json!({}) } else { json!({"chrome": chrome()}) };
+        StandIn::new(env!("CARGO_MANIFEST_DIR"))
+            .binary(env!("CARGO_BIN_EXE_browser"))
+            .settings(settings)
+            .state_dir(state())
+            .machine("live")
+            .start()
+            .unwrap()
+    }
+
+    fn unix() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    pub fn evidence(row: &str, line: impl AsRef<str>) {
+        println!("EVIDENCE LIVE {row}: {}", line.as_ref());
+    }
+
+    /// agent-browser itself, in the extension's own home and sockets, on the sign-in's session.
+    fn ab(id: &str, args: &[&str]) -> Value {
+        use sha2::{Digest, Sha256};
+        // The stand-in keeps the extension's state in `<state_dir>/extensions/<id>`: the install and the socket hash are there.
+        let st = state().join("extensions").join("browser");
+        let bin = browser::install::installed(&st).expect("agent-browser installed by the sign-in");
+        let sock = format!("/tmp/pbr-{}", &format!("{:x}", Sha256::digest(st.to_string_lossy().as_bytes()))[..8]);
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(["--session", &format!("signin-{id}"), "--json"]).args(args);
+        cmd.env("HOME", st.join("home"))
+            .env("AGENT_BROWSER_SOCKET_DIR", sock)
+            .env("AGENT_BROWSER_NO_VERSION_CHECK", "1");
+        if !chrome().is_empty() {
+            cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome());
+        }
+        let out = cmd.output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&out.stdout)}))
+    }
+
+    /// One frame's metadata straight from the sign-in's stream: the size the extension scales clicks by.
+    fn stream_meta(id: &str) -> Value {
+        let port = ab(id, &["stream", "status"])["data"]["port"].as_u64().unwrap_or(0) as u16;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(tcp) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
+            return json!({"error": format!("no stream on port {port}")});
+        };
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let Ok((mut ws, _)) = tungstenite::client::client(format!("ws://127.0.0.1:{port}/?maxFps=10"), tcp) else {
+            return json!({"error": "no handshake"});
+        };
+        for _ in 0..50 {
+            let Ok(tungstenite::Message::Text(t)) = ws.read() else { continue };
+            let v: Value = serde_json::from_str(t.as_str()).unwrap_or_default();
+            if v["type"] == "frame" {
+                return v["metadata"].clone();
+            }
+        }
+        json!({"error": "no frame"})
+    }
+
+    /// A page expression's value, written by the page as JSON.
+    fn js(id: &str, expr: &str) -> Value {
+        let got = ab(id, &["eval", &format!("JSON.stringify({expr})")]);
+        let r = &got["data"]["result"];
+        r.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| r.clone())
+    }
+
+    /// The sign-in started at `url`, its pane watched (a real frame in) and controlled.
+    fn start(node: &StandIn, id: &str, url: &str) -> PaneView {
+        node.call(
+            "credentials.sign_in",
+            json!({"form": "login", "label": "grid", "person": {"name": "james"}, "session": {"id": id}, "start": url}),
+        )
+        .unwrap();
+        let pane = node.open_pane("signin", json!({"session": id})).unwrap();
+        pane.viewers(1).unwrap();
+        pane.wait(Duration::from_secs(30), |p| p.frame_count() > 0).unwrap();
+        pane.control(Some(unix() + 600), "james", "grid").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        pane
+    }
+
+    /// The pane's latest frame as a still in $GRID_OUT.
+    fn still(pane: &PaneView, name: &str) -> String {
+        let dir =
+            std::env::var("GRID_OUT").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join("pb-grid-out"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        let Some(f) = pane.video_frames().last().cloned() else { return "no frame".into() };
+        let p: PathBuf = Path::new(&dir).join(format!("{name}.jpg"));
+        std::fs::write(&p, &f.jpeg).unwrap();
+        p.display().to_string()
+    }
+
+    /// A click at the centre of `selector`'s box, as the apps send it: 0-1 of the picture.
+    fn click(pane: &PaneView, id: &str, selector: &str) {
+        let r = js(id, &format!("(()=>{{const b=document.querySelector({selector:?}).getBoundingClientRect();return {{x:(b.left+b.width/2)/innerWidth,y:(b.top+b.height/2)/innerHeight}}}})()"));
+        let (x, y) = (r["x"].as_f64().unwrap(), r["y"].as_f64().unwrap());
+        for phase in ["move", "down", "up"] {
+            let mut e = json!({"kind": "pointer", "x": x, "y": y, "phase": phase});
+            if phase != "move" {
+                e["button"] = json!("left");
+                e["clicks"] = json!(1);
+            }
+            pane.control_input(e).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn key(pane: &PaneView, code: u64, chars: &str, mods: Value) {
+        pane.control_input(json!({"kind": "key", "code": code, "chars": chars, "mods": mods.clone(), "phase": "down"}))
+            .unwrap();
+        pane.control_input(json!({"kind": "key", "code": code, "chars": "", "mods": mods, "phase": "up"})).unwrap();
+    }
+
+    fn end(_node: &StandIn, pane: PaneView) {
+        let _ = pane.close("done");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    /// Rows 1, 2 and 5 live: click a field, type letters, a paste and Backspace; Tab to the next field and type a code
+    /// key by key; Return submits the form.
+    #[test]
+    #[ignore]
+    fn grid_live_r01_click_a_field_type_tab_a_code_and_return() {
+        let node = node();
+        let pane = start(&node, "gl1", "https://httpbin.org/forms/post");
+        click(&pane, "gl1", "input[name=custname]");
+        let focused = js("gl1", "document.activeElement.name");
+        key(&pane, 0, "a", json!([]));
+        key(&pane, 11, "B", json!(["shift"]));
+        pane.control_input(json!({"kind": "text", "text": "cd"})).unwrap();
+        key(&pane, 51, "", json!([]));
+        std::thread::sleep(Duration::from_millis(300));
+        let name = js("gl1", "document.querySelector('input[name=custname]').value");
+        let s1 = still(&pane, "r01-typed");
+        key(&pane, 48, "", json!([]));
+        std::thread::sleep(Duration::from_millis(200));
+        let tabbed = js("gl1", "document.activeElement.name");
+        for (code, d) in [(18, "1"), (19, "2"), (20, "3"), (21, "4"), (23, "5"), (22, "6")] {
+            key(&pane, code, d, json!([]));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let tel = js("gl1", "document.activeElement.value");
+        key(&pane, 36, "", json!([]));
+        std::thread::sleep(Duration::from_secs(3));
+        let url = js("gl1", "location.href");
+        let s2 = still(&pane, "r01-after-return");
+        evidence(
+            "r01",
+            format!("focused {focused}, custname {name}, Tab to {tabbed}, typed {tel}, after Return {url}; stills {s1} {s2}"),
+        );
+        assert_eq!(focused, "custname", "the click focused the field");
+        assert_eq!(name, "aBc", "a, B, cd pasted, Backspace");
+        assert_eq!(tabbed, "custtel");
+        assert_eq!(tel, "123456");
+        assert!(url.as_str().unwrap_or_default().ends_with("/post"), "Return submitted the form: {url}");
+        end(&node, pane);
+    }
+
+    /// Row 4 live: fields pinned to the page's corners, edges and middle; a click at each one's centre focuses it.
+    #[test]
+    #[ignore]
+    fn grid_live_r04_clicks_land_at_the_edges_and_the_middle() {
+        let node = node();
+        let pane = start(&node, "gl4", "https://example.com/");
+        let spots = [
+            ("tl", "top:0;left:0"),
+            ("tr", "top:0;right:0"),
+            ("bl", "bottom:0;left:0"),
+            ("br", "bottom:0;right:0"),
+            ("mid", "top:calc(50% - 15px);left:calc(50% - 30px)"),
+            ("top", "top:0;left:calc(50% - 30px)"),
+            ("right", "top:calc(50% - 15px);right:0"),
+        ];
+        let html: String = spots
+            .iter()
+            .map(|(id, at)| format!("<input id={id} style='position:fixed;{at};width:60px;height:30px;z-index:9'>"))
+            .collect();
+        js("gl4", &format!("(document.body.insertAdjacentHTML('beforeend', {html:?}), 1)"));
+        let size = js("gl4", "[innerWidth, innerHeight, devicePixelRatio]");
+        let mut landed = Vec::new();
+        for (id, _) in spots {
+            click(&pane, "gl4", &format!("#{id}"));
+            landed.push((id, js("gl4", "document.activeElement.id")));
+        }
+        let shot = still(&pane, "r04-corners");
+        // The picture the apps click on: a page shorter than its frame metadata says shows here.
+        let frame = pane.video_frames().last().map(|f| format!("{}x{}", f.width, f.height)).unwrap_or_default();
+        let meta = stream_meta("gl4");
+        evidence("r04", format!("page {size}, frame {frame}, metadata {meta}: {landed:?}; still {shot}"));
+        for (id, got) in &landed {
+            assert_eq!(got, id, "a click on #{id} focused {got}");
+        }
+        end(&node, pane);
+    }
+
+    /// Row 6 live: a scroll down moves the page down, a scroll up brings it back.
+    #[test]
+    #[ignore]
+    fn grid_live_r06_scroll_down_and_up() {
+        let node = node();
+        let pane = start(&node, "gl6", "https://www.rfc-editor.org/rfc/rfc9110.html");
+        let y0 = js("gl6", "scrollY").as_f64().unwrap_or(-1.0);
+        pane.control_input(json!({"kind": "scroll", "dx": 0, "dy": -800, "x": 0.5, "y": 0.5})).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let y1 = js("gl6", "scrollY").as_f64().unwrap_or(-1.0);
+        let shot = still(&pane, "r06-scrolled");
+        pane.control_input(json!({"kind": "scroll", "dx": 0, "dy": 500, "x": 0.5, "y": 0.5})).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let y2 = js("gl6", "scrollY").as_f64().unwrap_or(-1.0);
+        evidence("r06", format!("scrollY {y0} → down {y1} → up {y2}; still {shot}"));
+        assert!(y1 > y0, "scrolled down");
+        assert!(y2 < y1, "scrolled back up");
+        end(&node, pane);
+    }
+
+    /// Row 7 live: Save seals the real session (a cookie the page set), and a later run with that login is signed in
+    /// and the site sees the cookie. Cancel (closing the pane) seals nothing.
+    #[test]
+    #[ignore]
+    fn grid_live_r07_save_then_a_run_is_signed_in_and_cancel_seals_nothing() {
+        let node = node();
+        let pane = start(&node, "gl7", "https://httpbin.org/cookies/set?pb_grid=yes-7654321");
+        std::thread::sleep(Duration::from_secs(2));
+        let saved =
+            node.call("credentials.code", json!({"form": "login", "session": {"id": "gl7"}, "code": "save"})).unwrap();
+        let record = saved["value"].as_str().unwrap().to_string();
+        pane.wait(Duration::from_secs(5), |p| p.closed().is_some()).unwrap();
+        // Cancel: another sign-in, its pane closed
+        let other = start(&node, "gl7c", "https://httpbin.org/cookies/set?pb_cancel=no");
+        other.close("cancelled").unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let after = node
+            .call("credentials.code", json!({"form": "login", "session": {"id": "gl7c"}, "code": "save"}))
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "sealed!".into());
+        drop(node);
+        let settings = if chrome().is_empty() { json!({}) } else { json!({"chrome": chrome()}) };
+        let later = StandIn::new(env!("CARGO_MANIFEST_DIR"))
+            .binary(env!("CARGO_BIN_EXE_browser"))
+            .settings(settings)
+            .state_dir(state())
+            .machine("live")
+            .secrets([("browser.grid".to_string(), record.clone())])
+            .start()
+            .unwrap();
+        let run = later
+            .run(
+                "browser.run",
+                json!({"args": ["open", "https://httpbin.org/cookies"], "agent": "gridbot", "login": "grid"}),
+            )
+            .unwrap()
+            .result;
+        let body =
+            later.run("browser.run", json!({"args": ["get", "text", "body"], "agent": "gridbot"})).unwrap().result;
+        later.run("browser.run", json!({"args": ["close"], "agent": "gridbot"})).ok();
+        evidence(
+            "r07",
+            format!(
+                "record has the cookie: {}; run signed_in={}; site sees it: {}; Save after Cancel: {after:?}",
+                record.contains("pb_grid"),
+                run["signed_in"],
+                body.to_string().contains("pb_grid")
+            ),
+        );
+        assert!(record.contains("pb_grid"));
+        assert_eq!(run["signed_in"], "state");
+        assert!(body.to_string().contains("yes-7654321"), "{body}");
+        assert!(after.contains("has ended"), "{after}");
+    }
+}
