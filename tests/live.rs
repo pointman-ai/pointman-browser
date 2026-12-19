@@ -247,6 +247,17 @@ mod grid_live {
         json!({"error": "no frame"})
     }
 
+    /// Close `signin-<id>` if an earlier run left it open. A row that panics never reaches `end()`, and every run
+    /// uses the same ids, so the next run's first command met the old session's daemon and got no answer ("EOF while
+    /// parsing"). People's sign-ins get a new id each time. Nothing to close before agent-browser is installed.
+    fn leftover(id: &str) {
+        let st = state().join("extensions").join("browser");
+        if browser::install::installed(&st).is_some() {
+            let closed = ab(id, &["close"]);
+            evidence("setup", format!("signin-{id} closed before the row: {closed}"));
+        }
+    }
+
     /// A page expression's value, written by the page as JSON.
     fn js(id: &str, expr: &str) -> Value {
         let got = ab(id, &["eval", &format!("JSON.stringify({expr})")]);
@@ -256,6 +267,7 @@ mod grid_live {
 
     /// The sign-in started at `url`, its pane watched (a real frame in) and controlled.
     fn start(node: &StandIn, id: &str, url: &str) -> PaneView {
+        leftover(id);
         node.call(
             "credentials.sign_in",
             json!({"form": "login", "label": "grid", "person": {"name": "james"}, "session": {"id": id}, "start": url}),
