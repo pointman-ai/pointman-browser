@@ -342,11 +342,21 @@ impl FakeStream {
     }
 
     /// Waits up to 5 s for `n` inputs.
+    /// The inputs once at least `n` are in and no more come for 150 ms: a count set too low shows as a wrong
+    /// answer every time, not as one that depends on how fast the rest arrive.
     pub fn wait_inputs(&self, n: usize) -> Vec<Value> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while self.inputs().len() < n && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        self.inputs()
+        let mut seen = self.inputs().len();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let now = self.inputs().len();
+            if now == seen || std::time::Instant::now() >= deadline {
+                return self.inputs();
+            }
+            seen = now;
+        }
     }
 }
