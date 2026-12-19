@@ -450,19 +450,11 @@ mod grid_live {
         let close = || later.run("browser.run", json!({"args": ["close"], "agent": "gridbot"})).ok();
         // an earlier run that failed here left gridbot's session open: start without it
         close();
-        let open = || {
-            later.run(
+        let run = later
+            .run(
                 "browser.run",
                 json!({"args": ["open", "https://httpbin.org/cookies"], "agent": "gridbot", "login": "grid"}),
             )
-        };
-        // httpbin sometimes takes over 25 s to load: one more try, signed in afresh
-        let run = open()
-            .or_else(|e| {
-                evidence("r07", format!("open failed, trying once more: {e:#}"));
-                close();
-                open()
-            })
             .unwrap()
             .result;
         let body =
