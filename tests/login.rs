@@ -250,6 +250,33 @@ fn a_saved_session_is_loaded_from_a_private_file_then_the_site_opened() {
     }
 }
 
+/// EXT-229: the login's site slow to fire `load` (httpbin's homepage: fonts and scripts) still runs the command, on
+/// the saved session; a site that can't be reached at all still stops the run.
+#[test]
+fn a_site_slow_to_load_still_runs_the_command_and_one_that_cant_be_reached_doesnt() {
+    let state =
+        json!({"cookies": [{"name": "sid", "value": "cookie-v4lue-1", "domain": "httpbin.org"}], "origins": []});
+    let rec = own(json!({"URL": "https://httpbin.org", "STATE": state.to_string()}), &["URL"]);
+
+    let fake = Fake::new();
+    std::fs::write(fake.dir.path().join("open-fails"), "Timed out after 25000ms waiting for load state 'load'")
+        .unwrap();
+    let node = node_with_secrets(&fake, json!({}), &[("browser.grid", &rec)]);
+    let done = node.run("browser.run", json!({"args": ["snapshot"], "agent": "gridbot", "login": "grid"})).unwrap();
+    assert_eq!(done.result["signed_in"], "state", "{}", done.result);
+    let words: Vec<_> = fake.calls().iter().map(|c| c.args.join(" ")).collect();
+    assert!(words.iter().any(|w| w.ends_with("open https://httpbin.org")), "{words:?}");
+    assert!(words.last().unwrap().ends_with("snapshot"), "the command ran after the slow open: {words:?}");
+
+    let fake = Fake::new();
+    std::fs::write(fake.dir.path().join("open-fails"), "net::ERR_NAME_NOT_RESOLVED at https://httpbin.org/").unwrap();
+    let node = node_with_secrets(&fake, json!({}), &[("browser.grid", &rec)]);
+    let e = node.run("browser.run", json!({"args": ["snapshot"], "agent": "gridbot", "login": "grid"})).unwrap_err();
+    let e = format!("{e:#}");
+    assert!(e.contains("opening the site failed") && e.contains("ERR_NAME_NOT_RESOLVED"), "{e}");
+    assert!(fake.calls_of("snapshot").is_empty(), "no command after a site that can't be reached");
+}
+
 #[test]
 fn a_url_alone_is_opened_and_nothing_else() {
     let fake = Fake::new();
