@@ -493,6 +493,17 @@ fn sign_in(
     if let Some(headers) = l.access_headers() {
         write_private(&config, &json!({"headers": headers}).to_string())?;
     }
+    // EXT-229: the login's site opened, but a page slow to fire `load` (fonts, scripts) doesn't fail the run: the
+    // session is in by then, and the run's own command goes on. Anything else (no such host, refused) still fails it.
+    let open_site = |url: &str| -> anyhow::Result<()> {
+        match step(with_access(vec![s("open"), url.to_string()]), None, "opening the site") {
+            Err(e) if load_timed_out(&e) => {
+                x.h.log(format!("{agent}: the login's site was slow to load, carrying on: {e:#}"));
+                Ok(())
+            }
+            r => r,
+        }
+    };
     let result = (|| match how {
         How::State => {
             // the saved session: cookies and storage, from a file only this user reads, deleted straight after
@@ -506,7 +517,7 @@ fn sign_in(
             let _ = std::fs::remove_file(&file);
             loaded?;
             match l.url() {
-                Some(url) => step(with_access(vec![s("open"), url.to_string()]), None, "opening the site"),
+                Some(url) => open_site(url),
                 None => Ok(()),
             }
         }
@@ -531,13 +542,17 @@ fn sign_in(
             let _ = step(vec![s("auth"), s("delete"), profile.clone()], None, "removing the saved login");
             saved
         }
-        How::Open => {
-            step(with_access(vec![s("open"), l.url().unwrap_or_default().to_string()]), None, "opening the site")
-        }
+        How::Open => open_site(l.url().unwrap_or_default()),
         How::None => Ok(()),
     })();
     let _ = std::fs::remove_file(&config);
     result
+}
+
+/// agent-browser's answer when a page opened but never fired `load` in time: "Timed out after 25000ms waiting for
+/// load state 'load'".
+fn load_timed_out(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("waiting for load state")
 }
 
 /// A file only this user can read, made with that mode from the start.

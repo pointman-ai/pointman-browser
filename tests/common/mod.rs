@@ -43,7 +43,8 @@ for a in "$@"; do
   if [ "$a" = "--headed" ] && [ -f "$here/headed-fails" ]; then echo '{"success":false,"data":null,"error":"Missing X server or $DISPLAY"}'; exit 1; fi
 done
 case "$1" in
-  open) echo '{"success":true,"data":{"title":"Example Domain","url":"'"$2"'"},"error":null}';;
+  open) if [ -f "$here/open-fails" ]; then echo '{"success":false,"data":null,"error":"'"$(cat "$here/open-fails")"'"}'; exit 1; fi
+    echo '{"success":true,"data":{"title":"Example Domain","url":"'"$2"'"},"error":null}';;
   auth) case "$2" in
     save) cat > "$here/stdin.log"; echo '{"success":true,"data":{"saved":"'"$3"'"},"error":null}';;
     login) if [ -f "$here/login-fails" ]; then echo '{"success":false,"data":null,"error":"login failed for hunter2 pass"}'; exit 1; fi
