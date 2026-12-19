@@ -91,7 +91,7 @@ fn the_pane_shows_frames_while_watched_and_takes_input_under_control() {
     pane.viewers(1).unwrap();
     pane.wait(Duration::from_secs(5), |p| p.frame_count() > 0).unwrap();
     let f = &pane.video_frames()[0];
-    assert_eq!((f.width, f.height), (64, 48), "the frame's own size, from its JPEG");
+    assert_eq!((f.width, f.height), (64, 36), "the frame's own size, from its JPEG");
     assert_eq!(f.jpeg, tiny_jpeg());
 
     // no grant: refused, and nothing reaches the page

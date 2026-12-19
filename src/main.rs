@@ -1164,12 +1164,12 @@ fn pump(stream: Arc<Stream>, pane: Pane) {
                 }
                 let m = &v["metadata"];
                 let (Some(w), Some(h)) = (m["deviceWidth"].as_f64(), m["deviceHeight"].as_f64()) else { continue };
-                if w > 0.0 && h > 0.0 {
-                    *lock(&stream.size) = (w, h);
-                }
                 let Some(data) = v["data"].as_str() else { continue };
                 let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(data) else { continue };
                 let Some((pw, ph)) = signin::jpeg_size(&jpeg) else { continue };
+                if w > 0.0 && h > 0.0 {
+                    *lock(&stream.size) = signin::page_size((w, h), (pw, ph));
+                }
                 if pane.viewers() > 0 {
                     let at = m["timestamp"].as_f64().map_or_else(|| now() * 1000, |t| t as u64);
                     pane.frame(&jpeg, pw, ph, at);

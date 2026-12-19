@@ -264,8 +264,14 @@ pub struct FakeStream {
 
 /// A real 64x48 JPEG's first bytes are enough: the extension reads its size from the frame header.
 pub fn tiny_jpeg() -> Vec<u8> {
+    jpeg_of(64, 36)
+}
+
+/// A JPEG header saying the picture is `w`x`h`: all the extension reads of a frame's pixels.
+pub fn jpeg_of(w: u16, h: u16) -> Vec<u8> {
     let mut j = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
-    j.extend([0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 48, 0x00, 64, 0x01, 0x01, 0x11, 0x00]);
+    let ([w1, w0], [h1, h0]) = (w.to_be_bytes(), h.to_be_bytes());
+    j.extend([0xFF, 0xC0, 0x00, 0x0B, 0x08, h1, h0, w1, w0, 0x01, 0x01, 0x11, 0x00]);
     j.extend([0xFF, 0xD9]);
     j
 }
@@ -276,8 +282,16 @@ impl FakeStream {
     }
 
     /// One session's own stream (`signin-<id>`: the fake answers its `stream status` with this port), its frames
-    /// saying the page is `device` CSS pixels big.
+    /// saying the page is `device` CSS pixels big, each a picture of it 64 pixels wide (as agent-browser scales one
+    /// down: the page's shape).
     pub fn start_with(fake: &Fake, session: Option<&str>, device: (u32, u32)) -> FakeStream {
+        let h = (64.0 * f64::from(device.1) / f64::from(device.0)).round() as u16;
+        Self::start_picture(fake, session, device, (64, h))
+    }
+
+    /// A stream whose metadata says `device` while its pictures are `picture`: full Chromium's metadata gives the
+    /// window (1280x720) around a shorter page (1280x633), which is what the picture shows.
+    pub fn start_picture(fake: &Fake, session: Option<&str>, device: (u32, u32), picture: (u16, u16)) -> FakeStream {
         use base64::Engine as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -296,7 +310,7 @@ impl FakeStream {
                     let Ok(mut ws) = tungstenite::accept(tcp) else { return };
                     n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     ws.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
-                    let data = base64::engine::general_purpose::STANDARD.encode(tiny_jpeg());
+                    let data = base64::engine::general_purpose::STANDARD.encode(jpeg_of(picture.0, picture.1));
                     let frame = serde_json::json!({"type": "frame", "seq": 1, "data": data,
                         "metadata": {"deviceWidth": device.0, "deviceHeight": device.1, "timestamp": 1785038682238u64}});
                     loop {
