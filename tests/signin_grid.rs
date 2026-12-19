@@ -165,7 +165,7 @@ fn r03_control_off_or_run_out_is_refused_and_nothing_reaches_the_page() {
 
 /// Row 4: x and y are 0-1 of the picture the app shows (the app takes off the letterbox: Next's control::point). The
 /// extension puts them on the page's own size, from the frames' metadata, whatever the picture's pixels: a 390x844
-/// phone-shaped page sent as a 64x48 JPEG. Corners, edges and the middle.
+/// phone-shaped page sent as a 64x138 JPEG. Corners, edges and the middle.
 #[test]
 fn r04_a_click_lands_on_the_page_at_the_edges_and_the_middle() {
     let fake = Fake::new();
@@ -185,6 +185,26 @@ fn r04_a_click_lands_on_the_page_at_the_edges_and_the_middle() {
     let want: Vec<(f64, f64)> = spots.iter().map(|(x, y)| (x * 390.0, y * 844.0)).collect();
     assert_eq!(landed, want);
     evidence("r04", format!("390x844 page: {landed:?}"));
+}
+
+/// Row 4b: full Chromium (nixos): the metadata says the 1280x720 window, the picture is its 1280x633 page. A click
+/// lands on the page the picture shows, not 14% lower (EXT-219's live r04: the bottom and middle missed).
+#[test]
+fn r04b_a_page_shorter_than_its_window() {
+    let fake = Fake::new();
+    let stream = FakeStream::start_picture(&fake, None, (1280, 720), (1280, 633));
+    let node = node(&fake, json!({}));
+    sign_in(&node, "r04b");
+    let pane = controlled_pane(&node, "r04b");
+    std::thread::sleep(Duration::from_millis(200));
+    let spots = [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
+    for (x, y) in spots {
+        pane.control_input(json!({"kind": "pointer", "x": x, "y": y, "phase": "move"})).unwrap();
+    }
+    let got = stream.wait_inputs(spots.len());
+    let landed: Vec<(f64, f64)> = got.iter().map(|m| (m["x"].as_f64().unwrap(), m["y"].as_f64().unwrap())).collect();
+    assert_eq!(landed, vec![(0.0, 0.0), (640.0, 316.5), (1280.0, 633.0)]);
+    evidence("r04b", format!("metadata 1280x720, picture 1280x633: {landed:?}"));
 }
 
 // ------------------------------------------------------------------ 5: keys

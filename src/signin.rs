@@ -25,6 +25,23 @@ pub const NOTE_MAX: usize = 300;
 /// The page's size before the first frame says otherwise: agent-browser's default viewport.
 pub const VIEWPORT: (f64, f64) = (1280.0, 720.0);
 
+/// The page's size in CSS pixels, which clicks are scaled to. A frame's metadata says the screen's size: in full
+/// Chromium (nixos), a 1280x720 window around a 1280x633 page. The picture is the page, so its aspect wins over the
+/// metadata's when they differ by more than rounding.
+pub fn page_size(meta: (f64, f64), picture: (u16, u16)) -> (f64, f64) {
+    let (pw, ph) = (f64::from(picture.0), f64::from(picture.1));
+    if pw <= 0.0 || ph <= 0.0 {
+        return meta;
+    }
+    let h = meta.0 * ph / pw;
+    // within a picture pixel: a scaled-down picture's rounding, not a different page
+    if (h - meta.1).abs() <= meta.0 / pw + 0.5 {
+        meta
+    } else {
+        (meta.0, h)
+    }
+}
+
 /// The sign-in's session name from core's sign-in id: `signin-<id>`, in what agent-browser takes.
 pub fn session_name(id: &str) -> Result<String> {
     let clean: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(48).collect();
@@ -438,6 +455,19 @@ fn typed(text: &str) -> Result<Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_page_size_follows_the_picture_not_the_screen() {
+        // nixos Chromium: the metadata says the 1280x720 window, the picture is its 1280x633 page.
+        assert_eq!(page_size((1280.0, 720.0), (1280, 633)), (1280.0, 633.0));
+        // chrome-headless-shell: the same.
+        assert_eq!(page_size((1280.0, 720.0), (1280, 720)), (1280.0, 720.0));
+        // A bigger page, scaled down to the stream's 1280x720: CSS pixels stay the metadata's.
+        assert_eq!(page_size((1920.0, 1080.0), (1280, 720)), (1920.0, 1080.0));
+        // A phone's page scaled to 720 high, or to 64 wide: rounding, not a different page.
+        assert_eq!(page_size((390.0, 844.0), (333, 720)), (390.0, 844.0));
+        assert_eq!(page_size((390.0, 844.0), (64, 138)), (390.0, 844.0));
+    }
     use super::*;
 
     const NOW: u64 = 1_000;
