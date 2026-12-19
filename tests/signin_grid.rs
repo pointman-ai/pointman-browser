@@ -89,7 +89,9 @@ fn r01_mac_app_click_a_field_type_and_the_text_reaches_the_page() {
     ] {
         pane.control_input(e.clone()).unwrap_or_else(|err| panic!("{e} refused: {err:#}"));
     }
-    let got = stream.wait_inputs(17);
+    // 3 pointer, 4 key and 12 char messages
+    let got = stream.wait_inputs(19);
+    assert_eq!(got.len(), 19, "{got:?}");
     let press = got.iter().find(|m| m["eventType"] == "mousePressed").expect("a mousePressed reached the page");
     assert_eq!((press["x"].as_f64(), press["y"].as_f64()), (Some(640.0), Some(288.0)));
     assert_eq!(typed(&got), "hi@example.dev");
