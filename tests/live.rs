@@ -198,11 +198,15 @@ fn saves_a_password_sign_in_and_a_run_is_signed_in_with_it() {
     println!("save while signed out: {e}");
     assert!(e.to_string().contains("asks for a password"), "{e}");
 
-    // 2. signed in through Control, as a person would: Tab to the username, type, Tab, type, Return
+    // 2. signed in through Control, as a person would: Tab to the username, type, Tab, type, Return. The page's focus
+    // order is its skip link, its home link, the GitHub ribbon, then the username box: 4 Tabs (one too few lands on
+    // the home link, and Return opens `/` signed out, which Save can't tell from a signed-in page)
     let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
     pane.control(Some(until), "james", "live").unwrap();
     pane.control_input(json!({"kind": "pointer", "x": 0.5, "y": 0.9, "phase": "move"})).unwrap();
-    pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
+    for _ in 0..4 {
+        pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
+    }
     pane.control_input(json!({"kind": "text", "text": "tomsmith"})).unwrap();
     pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
     pane.control_input(json!({"kind": "text", "text": "SuperSecretPassword!"})).unwrap();
@@ -216,6 +220,7 @@ fn saves_a_password_sign_in_and_a_run_is_signed_in_with_it() {
     let st: Value = serde_json::from_str(v["vars"]["STATE"].as_str().unwrap()).unwrap();
     let names: Vec<&str> = st["cookies"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
     println!("cookies saved: {names:?}");
+    // rack.session is there signed out too: the restore below, landing in the secure area, is what shows the sign-in
     assert!(names.contains(&"rack.session"), "the site's session cookie: {names:?}");
     pane.wait(Duration::from_secs(5), |p| p.closed().is_some()).unwrap();
     drop(node);
