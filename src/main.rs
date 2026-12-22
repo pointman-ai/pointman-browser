@@ -1373,32 +1373,27 @@ fn signin_window(x: &Ext, id: &str) -> anyhow::Result<bool> {
     }
 }
 
-/// `credentials.code` "save": the session's cookies and storage, with the origin it's on, as the login's record. The
-/// sign-in ends after; a page that isn't on an https site yet keeps it open, to sign in and Save again.
+/// `credentials.code` "save": the page's cookies and storage, with the origin it's on, as the login's record. The
+/// sign-in ends after; a page that's still signing in (another site, loading, a password box) keeps it open, to sign
+/// in and Save again.
 fn credentials_code(x: &Ext, req: &CredentialsCodeRequest) -> anyhow::Result<CredentialsCodeResponse> {
     the_form(&req.form)?;
     let id = req.session.as_option().map(|s| s.id.clone()).unwrap_or_default();
     if req.code != "save" {
         bail!("this sign-in is kept with Save, beside its pane");
     }
-    let (session, dir) = {
+    let (session, start) = {
         let mut open = lock(&x.signins);
         let s = open
             .get_mut(&id)
             .context("this sign-in has ended (cancelled, closed, or 15 minutes idle): start it again")?;
         s.last = now();
-        (s.session.clone(), s.dir.clone())
+        (s.session.clone(), s.start.clone())
     };
-    let page = signin_call(x, &session, &["get", "url"], QUICK)?;
-    let url = page["data"]["url"].as_str().unwrap_or_default();
-    let origin =
-        login::origin_of(url).map_err(|_| anyhow!("the pane isn't on an https site yet: sign in, then Save"))?;
-    let file = dir.join("state.json");
-    let path = file.to_string_lossy().to_string();
-    let saved = signin_call(x, &session, &["state", "save", path.as_str()], QUICK)
-        .and_then(|_| std::fs::read_to_string(&file).context("agent-browser saved no state"));
-    let _ = std::fs::remove_file(&file);
-    let (value, note) = signin::record(&origin, &saved?)?;
+    let page = signin_call(x, &session, &["eval", signin::PAGE_JS], QUICK)?;
+    let cookies = signin_call(x, &session, &["cookies", "get"], QUICK)?;
+    let (origin, state) = signin::page_state(&start, &page["data"]["result"], &cookies["data"])?;
+    let (value, note) = signin::record(&origin, &state)?;
     signin_end(x, &id, "saved", true);
     if let Some(note) = &note {
         x.h.log(format!("{session}: {note}"));
