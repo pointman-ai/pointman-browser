@@ -229,6 +229,7 @@ pub fn node_with_secrets(fake: &Fake, settings: Value, secrets: &[(&str, &str)])
         .machine("testbox")
         .secrets(secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())))
         .env("POINTMAN_BROWSER_CLI", fake.path())
+        .env("POINTMAN_BROWSER_NIXOS", "0")
         .start()
         .unwrap();
     std::mem::forget(home);
@@ -244,6 +245,7 @@ pub fn node_in(fake: &Fake, settings: Value, home: &std::path::Path) -> StandIn 
         .settings(settings)
         .machine("testbox")
         .env("POINTMAN_BROWSER_CLI", fake.path())
+        .env("POINTMAN_BROWSER_NIXOS", "0")
         .env("AGENT_BROWSER_SESSION", "someone-elses")
         .start()
         .unwrap()
