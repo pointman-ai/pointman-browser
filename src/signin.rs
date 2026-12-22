@@ -592,6 +592,10 @@ mod tests {
         assert!(refused(page("https://stage.example.dev/login", "loading", false)).contains("still loading"));
         assert!(refused(page("https://stage.example.dev/login", "complete", true)).contains("asks for a password"));
         assert!(refused(page("about:blank", "complete", false)).contains("isn't on an https site"));
+        // the limit (EXT-232): a signed-out page with no password box, such as the site's home, is taken. Save can't
+        // tell signed in from signed out on a site it knows nothing of: the person taps Save once they're in, and a
+        // run restored from it says the page it landed on
+        assert!(page_state(start, &page("https://stage.example.dev/", "complete", false), &cookies).is_ok());
     }
 
     #[test]
