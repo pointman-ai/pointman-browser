@@ -491,6 +491,7 @@ fn r10_idle_ends_it_and_use_keeps_it() {
         .binary(env!("CARGO_BIN_EXE_browser"))
         .machine("testbox")
         .env("POINTMAN_BROWSER_CLI", fake.path())
+        .env("POINTMAN_BROWSER_NIXOS", "0")
         .env("POINTMAN_BROWSER_SIGNIN_IDLE_SECS", "2")
         .env("POINTMAN_BROWSER_SWEEP_SECS", "1")
         .start()

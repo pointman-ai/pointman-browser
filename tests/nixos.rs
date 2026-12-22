@@ -68,7 +68,7 @@ fn nixos(fake: &Fake, nix: &Path, settings: Value) -> StandIn {
         .machine("testbox")
         .env("POINTMAN_BROWSER_CLI", fake.path())
         .env("POINTMAN_BROWSER_NIXOS", "1")
-        .env("PATH", format!("{}:/usr/bin:/bin", nix.display()))
+        .env("PATH", format!("{}:{}", nix.display(), std::env::var("PATH").unwrap_or_default()))
         .start()
         .unwrap();
     std::mem::forget(home);
