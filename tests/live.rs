@@ -2,7 +2,7 @@
 //! agent-browser and its Chrome into a scratch state folder, then opens example.com, snapshots, and takes a still.
 
 use pointman_extension::testing::StandIn;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 #[ignore]
@@ -111,12 +111,13 @@ fn signs_in_from_the_pane_and_a_run_uses_it() {
     pane.control_input(json!({"kind": "key", "code": 48})).unwrap(); // Tab: to the page's one link
     pane.control_input(json!({"kind": "key", "code": 36})).unwrap(); // Return: follow it
     std::thread::sleep(Duration::from_secs(5));
-    let saved =
-        node.call("credentials.code", json!({"form": "login", "session": {"id": "live_1"}, "code": "save"})).unwrap();
-    let record: serde_json::Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
-    println!("saved URL: {}", record["vars"]["URL"]);
-    assert_ne!(record["vars"]["URL"], "https://example.com", "Tab and Return followed the link");
-    pane.wait(Duration::from_secs(5), |p| p.closed().is_some()).unwrap();
+    // the link goes to iana.org, another site than the sign-in's start: Save refuses it, naming where the page is
+    let e = node
+        .call("credentials.code", json!({"form": "login", "session": {"id": "live_1"}, "code": "save"}))
+        .unwrap_err();
+    println!("save on another site: {e}");
+    assert!(e.to_string().contains("iana.org"), "Tab and Return followed the link: {e}");
+    pane.close("done").unwrap();
 
     // 2. a cookie set in a pane's session reaches an agent's run through STATE
     ask("live_2", "https://httpbin.org/cookies/set?pb_live=yes-1234567");
@@ -160,6 +161,340 @@ fn signs_in_from_the_pane_and_a_run_uses_it() {
     println!("length: {}", len["data"]);
     assert!(len.to_string().contains("15"), "the value went in whole: {len}");
     run(json!(["close"]), "form");
+}
+
+/// EXT-232 on nixos (never mac-m4): a password sign-in on a public test login (the-internet.herokuapp.com's published
+/// tomsmith account, no one's real login). Save refuses the sign-in page while its password box shows, seals the
+/// session once signed in through the pane's Control, and a later run with the login is in the secure area.
+#[test]
+#[ignore]
+fn saves_a_password_sign_in_and_a_run_is_signed_in_with_it() {
+    use std::time::Duration;
+    let chrome = std::env::var("LIVE_CHROME").unwrap_or_default();
+    let settings = if chrome.is_empty() { json!({}) } else { json!({"chrome": chrome}) };
+    let state = tempfile::tempdir().unwrap();
+    let start = |secrets: Vec<(String, String)>| {
+        StandIn::new(env!("CARGO_MANIFEST_DIR"))
+            .binary(env!("CARGO_BIN_EXE_browser"))
+            .settings(settings.clone())
+            .state_dir(state.path())
+            .machine("live")
+            .secrets(secrets)
+            .start()
+            .unwrap()
+    };
+    let node = start(vec![]);
+    let site = "https://the-internet.herokuapp.com";
+    let ask = json!({"form": "login", "label": "live", "person": {"name": "james"}, "session": {"id": "live_pw"},
+                     "start": format!("{site}/login")});
+    node.call("credentials.sign_in", ask).unwrap();
+    let pane = node.open_pane("signin", json!({"session": "live_pw"})).unwrap();
+    pane.viewers(1).unwrap();
+    pane.wait(Duration::from_secs(30), |p| p.frame_count() > 0).unwrap();
+    let save = || node.call("credentials.code", json!({"form": "login", "session": {"id": "live_pw"}, "code": "save"}));
+
+    // 1. still on the sign-in page: refused, and the sign-in stays open
+    let e = save().unwrap_err();
+    println!("save while signed out: {e}");
+    assert!(e.to_string().contains("asks for a password"), "{e}");
+
+    // 2. signed in through Control, as a person would: Tab to the username, type, Tab, type, Return. The page's focus
+    // order is its skip link, its home link, the GitHub ribbon, then the username box: 4 Tabs (one too few lands on
+    // the home link, and Return opens `/` signed out, which Save can't tell from a signed-in page)
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
+    pane.control(Some(until), "james", "live").unwrap();
+    pane.control_input(json!({"kind": "pointer", "x": 0.5, "y": 0.9, "phase": "move"})).unwrap();
+    for _ in 0..4 {
+        pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
+    }
+    pane.control_input(json!({"kind": "text", "text": "tomsmith"})).unwrap();
+    pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
+    pane.control_input(json!({"kind": "text", "text": "SuperSecretPassword!"})).unwrap();
+    pane.control_input(json!({"kind": "key", "code": 36})).unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let saved = save().unwrap();
+    let record = saved["value"].as_str().unwrap().to_string();
+    let v: Value = serde_json::from_str(&record).unwrap();
+    println!("saved URL: {}, note: {}", v["vars"]["URL"], saved["note"]);
+    assert_eq!(v["vars"]["URL"], site);
+    let st: Value = serde_json::from_str(v["vars"]["STATE"].as_str().unwrap()).unwrap();
+    let names: Vec<&str> = st["cookies"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    println!("cookies saved: {names:?}");
+    // rack.session is there signed out too: the restore below, landing in the secure area, is what shows the sign-in
+    assert!(names.contains(&"rack.session"), "the site's session cookie: {names:?}");
+    pane.wait(Duration::from_secs(5), |p| p.closed().is_some()).unwrap();
+    drop(node);
+
+    // 3. restore: a run with the login opens the secure area signed in
+    let node = start(vec![("browser.livepw".into(), record)]);
+    let run = |args: Value, login: Option<&str>| {
+        let mut p = json!({"args": args, "agent": "live-test"});
+        if let Some(l) = login {
+            p["login"] = json!(l);
+        }
+        node.run("browser.run", p).unwrap().result
+    };
+    let opened = run(json!(["open", format!("{site}/secure")]), Some("livepw"));
+    println!("signed_in: {}, url: {}", opened["signed_in"], opened["data"]["url"]);
+    assert_eq!(opened["signed_in"], "state", "{opened}");
+    let got = run(json!(["get", "text", "body"]), None);
+    println!("secure page: {}", got["data"]);
+    assert!(got.to_string().contains("Secure Area"), "signed in from the saved state: {got}");
+    run(json!(["close"]), None);
+}
+
+// ------------------------------------------------------------------ EXT-232: Save and restore on a local HTTPS site
+
+/// The fixture's server, stopped when the test ends, and the events it has printed.
+struct Site {
+    server: std::process::Child,
+    origin: String,
+    events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Site {
+    fn count(&self, event: &str) -> usize {
+        self.events.lock().unwrap().iter().filter(|e| *e == event).count()
+    }
+
+    /// Waits until the server has seen `event` `times` times.
+    fn saw(&self, event: &str, times: usize) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.count(event) < times {
+            assert!(std::time::Instant::now() < until, "no `{event}` x{times}: {:?}", self.events.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+fn sh(program: &str, args: &[&str], dir: &std::path::Path) {
+    let out = std::process::Command::new(program).args(args).current_dir(dir).output().expect(program);
+    assert!(out.status.success(), "{program}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// `tests/fixtures/https_signin.py` with a `localhost` certificate from a throwaway CA that only `home` trusts: its
+/// NSS database, which is where the Chrome the extension starts with that HOME looks. All of it is in temp folders.
+fn https_site(dir: &std::path::Path, home: &std::path::Path) -> Site {
+    use std::io::BufRead;
+    sh(
+        "openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=pointman-browser test CA",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        dir,
+    );
+    sh(
+        "openssl",
+        &["req", "-newkey", "rsa:2048", "-nodes", "-keyout", "site.key", "-out", "site.csr", "-subj", "/CN=localhost"],
+        dir,
+    );
+    let ext = "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n";
+    std::fs::write(dir.join("site.ext"), ext).unwrap();
+    sh(
+        "openssl",
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "site.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "site.ext",
+            "-out",
+            "site.crt",
+        ],
+        dir,
+    );
+    let db = home.join(".pki/nssdb");
+    std::fs::create_dir_all(&db).unwrap();
+    let db = format!("sql:{}", db.display());
+    sh("certutil", &["-d", &db, "-N", "--empty-password"], dir);
+    sh("certutil", &["-d", &db, "-A", "-t", "C,,", "-n", "pointman-browser-test", "-i", "ca.crt"], dir);
+    let mut server = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/https_signin.py"))
+        .args([dir.join("site.crt"), dir.join("site.key")])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3");
+    let mut lines = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let port = lines.next().expect("the server's port").unwrap();
+    let events = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let into = events.clone();
+    std::thread::spawn(move || lines.map_while(Result::ok).for_each(|l| into.lock().unwrap().push(l)));
+    Site { server, origin: format!("https://localhost:{port}"), events }
+}
+
+/// What the sign-in's page shows now: its path, readiness, password box and the fixture's signed-in marker. Read with
+/// agent-browser in the sign-in's own session, as the grid's rows do.
+fn look(state: &std::path::Path, chrome: &str, id: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let st = state.join("extensions").join("browser");
+    let bin = browser::install::installed(&st).expect("agent-browser installed by the sign-in");
+    let sock = format!("/tmp/pbr-{}", &format!("{:x}", Sha256::digest(st.to_string_lossy().as_bytes()))[..8]);
+    let js = "JSON.stringify({path: location.pathname, ready: document.readyState, \
+              password: !!document.querySelector('input[type=password]'), \
+              marker: !!document.querySelector('#signed-in')})";
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["--session", &format!("signin-{id}"), "--json", "eval", js])
+        .env("HOME", st.join("home"))
+        .env("AGENT_BROWSER_SOCKET_DIR", sock)
+        .env("AGENT_BROWSER_NO_VERSION_CHECK", "1");
+    if !chrome.is_empty() {
+        cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome);
+    }
+    let got: Value = serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap();
+    serde_json::from_str(got["data"]["result"].as_str().expect("the page's look")).unwrap()
+}
+
+/// The twin of `saves_a_password_sign_in_…` on a site of our own, so the sign-in is checked and not assumed: focus is
+/// on the username box before typing, the site has served the signed-in page before Save, and a fresh restore is served
+/// it again.
+///
+/// A saved state alone doesn't prove a sign-in: Save can't tell a signed-out page with no password box from a signed-in
+/// one, so a sign-in that only reached `/` is saved too, and restores to `/login`.
+///
+/// Needs `openssl`, `certutil` (nssTools) and `python3` on the PATH; Linux, where Chrome reads NSS.
+#[test]
+#[ignore]
+fn saves_a_sign_in_on_a_local_https_site_and_restores_it() {
+    use std::time::Duration;
+    let chrome = std::env::var("LIVE_CHROME").unwrap_or_default();
+    let settings = if chrome.is_empty() { json!({}) } else { json!({"chrome": chrome}) };
+    let state = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    let site = https_site(certs.path(), &state.path().join("extensions/browser/home"));
+    let origin = site.origin.clone();
+    let start = |secrets: Vec<(String, String)>| {
+        StandIn::new(env!("CARGO_MANIFEST_DIR"))
+            .binary(env!("CARGO_BIN_EXE_browser"))
+            .settings(settings.clone())
+            .state_dir(state.path())
+            .machine("live")
+            .secrets(secrets)
+            .start()
+            .unwrap()
+    };
+    let node = start(vec![]);
+    // a sign-in at /login, watched and controlled, once its page has loaded
+    let sign_in = |id: &str| {
+        let ask = json!({"form": "login", "label": "fixture", "person": {"name": "james"}, "session": {"id": id},
+                         "start": format!("{origin}/login")});
+        node.call("credentials.sign_in", ask).unwrap();
+        let pane = node.open_pane("signin", json!({"session": id})).unwrap();
+        pane.viewers(1).unwrap();
+        pane.wait(Duration::from_secs(30), |p| p.frame_count() > 0).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
+        pane.control(Some(until), "james", "live").unwrap();
+        pane.control_input(json!({"kind": "pointer", "x": 0.5, "y": 0.9, "phase": "move"})).unwrap();
+        pane
+    };
+    let save =
+        |id: &str| node.call("credentials.code", json!({"form": "login", "session": {"id": id}, "code": "save"}));
+    let seen = |id: &str, what: &str| {
+        let page = look(state.path(), &chrome, id);
+        println!("at Save ({what}): path {}, ready {}, password {}", page["path"], page["ready"], page["password"]);
+        page
+    };
+    let tab = json!({"kind": "key", "code": 48});
+    let enter = json!({"kind": "key", "code": 36});
+
+    // 1. still on /login: refused
+    let pane = sign_in("fx_in");
+    seen("fx_in", "before signing in");
+    let e = save("fx_in").unwrap_err();
+    println!("save refused: {e}");
+    assert!(e.to_string().contains("asks for a password"), "{e}");
+
+    // 2. signed in through Control: Tab to the username box, each stop confirmed by the page before the next key
+    for stop in ["skip", "home", "about", "username"] {
+        pane.control_input(tab.clone()).unwrap();
+        site.saw(&format!("focus {stop}"), 1);
+    }
+    println!("focus before typing: username");
+    pane.control_input(json!({"kind": "text", "text": "fixture-user"})).unwrap();
+    pane.control_input(tab.clone()).unwrap();
+    site.saw("focus password", 1);
+    pane.control_input(json!({"kind": "text", "text": "fixture-password"})).unwrap();
+    pane.control_input(enter.clone()).unwrap();
+    site.saw("secure 1", 1);
+    std::thread::sleep(Duration::from_secs(1));
+    let page = seen("fx_in", "signed in");
+    assert_eq!(page["path"], "/secure", "{page}");
+    assert_eq!(page["marker"], true, "{page}");
+    println!("before Save: signed-in page served and its marker shows");
+    let signed_in = save("fx_in").unwrap()["value"].as_str().unwrap().to_string();
+    println!("save accepted");
+
+    // 3. the negative: a sign-in that only reaches `/` (the home link) is saved too
+    let pane = sign_in("fx_home");
+    for (times, stop) in [(2, "skip"), (2, "home")] {
+        pane.control_input(tab.clone()).unwrap();
+        site.saw(&format!("focus {stop}"), times);
+    }
+    pane.control_input(enter).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let page = seen("fx_home", "only reached the home page");
+    assert_eq!(page["path"], "/", "{page}");
+    assert_eq!(page["marker"], false, "{page}");
+    let signed_out = save("fx_home").unwrap()["value"].as_str().unwrap().to_string();
+    println!("save accepted");
+    drop(node);
+
+    // 4. fresh restores, opening /secure: only the real sign-in is served the signed-in page again
+    for (label, record, path, marker) in [("fxin", signed_in, "/secure", true), ("fxhome", signed_out, "/login", false)]
+    {
+        let before = site.count("secure 1");
+        let node = start(vec![(format!("browser.{label}"), record)]);
+        let run = |args: Value, login: Option<&str>| {
+            let mut p = json!({"args": args, "agent": "live-test"});
+            if let Some(l) = login {
+                p["login"] = json!(l);
+            }
+            node.run("browser.run", p).unwrap().result
+        };
+        let opened = run(json!(["open", format!("{origin}/secure")]), Some(label));
+        let body = run(json!(["get", "text", "body"]), None).to_string();
+        run(json!(["close"]), None);
+        let shows = body.contains("Signed in to the fixture");
+        println!("restore {label}: landed on {}, marker {shows}", opened["data"]["url"]);
+        assert_eq!(opened["signed_in"], "state", "{opened}");
+        assert_eq!(opened["data"]["url"], format!("{origin}{path}"), "{opened}");
+        assert_eq!(shows, marker, "{body}");
+        if marker {
+            site.saw("secure 1", before + 1);
+        } else {
+            assert_eq!(site.count("secure 1"), before);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ EXT-219's grid on a real Chrome

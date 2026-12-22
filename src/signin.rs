@@ -130,10 +130,11 @@ pub fn page_state(start: &str, page: &Value, cookies: &Value) -> Result<(String,
     Ok((origin, state.to_string()))
 }
 
-/// A host's site, roughly: its last two labels (`app.example.dev` and `auth.example.dev` are one site).
+/// A host's site: its registrable domain by the public suffix list, so `app.example.dev` and `auth.example.dev` are
+/// one site, and `a.co.uk` and `b.co.uk`, or two `github.io` pages, are two.
 fn site(host: &str) -> String {
-    let host = host.split(':').next().unwrap_or_default();
-    host.rsplit('.').take(2).collect::<Vec<_>>().join(".")
+    let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    psl::domain_str(&host).unwrap_or(&host).to_string()
 }
 
 /// A state with only the cookies that go to `host` (its own, and its parent domains') and `host`'s own storage.
@@ -568,12 +569,33 @@ mod tests {
         );
         // another host of the same site is fine; still interactive (images loading) is fine
         assert!(page_state(start, &page("https://app.example.dev/", "interactive", false), &cookies).is_ok());
+        // a public suffix isn't a site: neighbours under co.uk, or on a shared host, are other sites
+        for (start, other) in [
+            ("https://shop.co.uk/login", "https://evil.co.uk/"),
+            ("https://alice.github.io/app", "https://bob.github.io/"),
+            ("https://a-app.vercel.app/login", "https://b-app.vercel.app/"),
+        ] {
+            let e = page_state(start, &page(other, "complete", false), &cookies).unwrap_err();
+            assert!(format!("{e:#}").contains("finish signing in there"), "{other} from {start}: {e:#}");
+        }
+        // sibling hosts of one site are that site, under a public suffix too
+        for (start, sibling) in [
+            ("https://auth.shop.co.uk/login", "https://www.shop.co.uk/"),
+            ("https://shop.co.uk/login", "https://www.shop.co.uk/"),
+            ("https://login.example.dev/", "https://app.example.dev/home"),
+        ] {
+            assert!(page_state(start, &page(sibling, "complete", false), &cookies).is_ok(), "{sibling} from {start}");
+        }
         let refused = |p: Value| format!("{:#}", page_state(start, &p, &cookies).unwrap_err());
         assert!(refused(page("https://accounts.google.com/v3/signin/challenge/dp", "complete", false))
             .contains("not stage.example.dev"));
         assert!(refused(page("https://stage.example.dev/login", "loading", false)).contains("still loading"));
         assert!(refused(page("https://stage.example.dev/login", "complete", true)).contains("asks for a password"));
         assert!(refused(page("about:blank", "complete", false)).contains("isn't on an https site"));
+        // the limit (EXT-232): a signed-out page with no password box, such as the site's home, is taken. Save can't
+        // tell signed in from signed out on a site it knows nothing of: the person taps Save once they're in, and a
+        // run restored from it says the page it landed on
+        assert!(page_state(start, &page("https://stage.example.dev/", "complete", false), &cookies).is_ok());
     }
 
     #[test]
