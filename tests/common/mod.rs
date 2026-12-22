@@ -53,12 +53,17 @@ case "$1" in
     *) echo '{"success":false,"data":null,"error":"unknown auth"}'; exit 2;;
   esac;;
   snapshot) echo '{"success":true,"data":{"origin":"https://example.com/","refs":{"e1":{"name":"Learn more","role":"link"}},"snapshot":"- link \"Learn more\" [ref=e1]"},"error":null}';;
-  eval) case "$2" in
+  eval) case "$*" in *readyState*) set -- eval page;; esac
+    case "$2" in
     big) printf '{"success":true,"data":{"pad":"%s"},"error":null}\n' "$(head -c 700000 /dev/zero | tr '\0' 'x')";;
       crash) echo "thread 'main' panicked" >&2; exit 101;;
       echo-typed) printf '{"success":true,"data":{"result":%s},"error":null}\n' "$(cat "$here/batch.stdin")";;
+    page) if [ -f "$here/page.url" ]; then u=$(cat "$here/page.url"); else u="https://staging.example/"; fi
+      pw=$(cat "$here/page.password" 2>/dev/null || echo false); rs=$(cat "$here/page.ready" 2>/dev/null || echo complete)
+      echo '{"success":true,"data":{"result":{"url":"'"$u"'","ready":"'"$rs"'","password":'"$pw"',"local":[],"session":[]}},"error":null}';;
     *) echo '{"success":true,"data":{"result":"ok"},"error":null}';;
   esac;;
+  cookies) echo '{"success":true,"data":{"cookies":[{"name":"sid","value":"cookie-v4lue-1","domain":"stage.example.dev","path":"/"}]},"error":null}';;
   click) echo '{"success":false,"data":null,"error":"Element not found: '"$2"'"}'; exit 1;;
   fill|type) echo '{"success":true,"data":{},"error":null}';;
   screenshot)

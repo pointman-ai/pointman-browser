@@ -94,9 +94,11 @@ For sites a form can't sign in to (codes, SSO, emailed links): the form's Sign-i
    picture) as mouse events, `scroll` as the wheel (`dy > 0` up), `key` (a macOS key code) as a key with its DOM code,
    and `text` as typed characters. On Linux, cmd is Ctrl, so copy, paste and select-all work. When control ends,
    anything still held down is let go.
-4. **Save:** `credentials.code` with `"save"` runs `state save` and answers the record as the value:
-   `{"kind":"env","vars":{"URL":"<origin at save>","STATE":"<state JSON>"},"plain":["URL"]}`. A page that isn't on
-   an https site yet keeps the sign-in open.
+4. **Save:** `credentials.code` with `"save"` reads the page's cookies (`cookies get`) and its own storage, and
+   answers the record as the value: `{"kind":"env","vars":{"URL":"<origin at save>","STATE":"<state JSON>"},"plain":["URL"]}`.
+   Not `state save`, which visits every site the sign-in passed through and can outlast its 30 s. A page that's still
+   signing in keeps the sign-in open, with what to do: not on https, on another site than the start's (Google's
+   sign-in), still loading, or still showing a password box.
 5. **The vault's cap is 64 KB a value.** A bigger session keeps only the cookies that go to the URL's host and that
    host's own storage, and the answer's `note` says so. Too big even then is an error.
 6. **A window on the app's own machine (EXT-219):** a pane opened with `"window": true` in its target (the Mac app

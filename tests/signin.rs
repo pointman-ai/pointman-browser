@@ -190,6 +190,33 @@ fn save_seals_the_session_as_the_login_and_ends_it() {
 }
 
 #[test]
+fn save_on_a_page_still_signed_out_or_loading_keeps_the_sign_in_open() {
+    let fake = Fake::new();
+    let node = node(&fake, json!({}));
+    sign_in(&node, "sin_7", Some("https://stage.example.dev/login")).unwrap();
+    let dir = fake.dir.path();
+    std::fs::write(dir.join("page.url"), "https://accounts.google.com/v3/signin/challenge/dp").unwrap();
+    let e = save(&node, "sin_7", "save").unwrap_err();
+    assert!(e.contains("not stage.example.dev"), "{e}");
+    std::fs::write(dir.join("page.url"), "https://stage.example.dev/login").unwrap();
+    std::fs::write(dir.join("page.ready"), "loading").unwrap();
+    assert!(save(&node, "sin_7", "save").unwrap_err().contains("still loading"));
+    std::fs::write(dir.join("page.ready"), "complete").unwrap();
+    std::fs::write(dir.join("page.password"), "true").unwrap();
+    assert!(save(&node, "sin_7", "save").unwrap_err().contains("asks for a password"));
+    assert!(signin_dir(&node, "sin_7").is_dir(), "still open, to sign in and Save again");
+    assert!(sessions_of(&fake, "close").is_empty(), "its browser is kept");
+    // signed in now: Save seals it, from the page's cookies, with no `state save` walking every site
+    std::fs::write(dir.join("page.password"), "false").unwrap();
+    std::fs::write(dir.join("page.url"), "https://stage.example.dev/home").unwrap();
+    let got = save(&node, "sin_7", "save").unwrap();
+    let record: Value = serde_json::from_str(got["value"].as_str().unwrap()).unwrap();
+    assert_eq!(record["vars"]["URL"], "https://stage.example.dev");
+    assert!(record["vars"]["STATE"].as_str().unwrap().contains("cookie-v4lue-1"));
+    assert!(fake.calls_of("state").is_empty(), "no state save");
+}
+
+#[test]
 fn save_on_a_page_that_isnt_https_keeps_the_sign_in_open() {
     let fake = Fake::new();
     let node = node(&fake, json!({}));
@@ -331,7 +358,7 @@ fn save_seals_the_windows_session_and_closes_it() {
     let value: Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
     assert_eq!(value["vars"]["URL"], "https://stage.example.dev");
     assert!(value["vars"]["STATE"].as_str().unwrap().contains("cookie-v4lue-1"));
-    let states = fake.calls_of("state");
+    let states = fake.calls_of("cookies");
     assert_eq!(states.len(), 1);
     assert_eq!(states[0].flag("--session").as_deref(), Some("signin-sin_w3"), "the headed session's state");
     // one close for the headless browser, one for the window

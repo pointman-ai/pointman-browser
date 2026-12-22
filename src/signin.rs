@@ -1,6 +1,6 @@
 //! Sign in yourself (EXT-156): `/browser add` starts a sign-in session of the extension's own, never an agent's, shown in
 //! the `signin` video pane with Control. The person signs in (codes, SSO and emailed links all work), taps Save, and
-//! the session's cookies and storage (agent-browser `state save`) are sealed as the login, with the URL's origin.
+//! the page's cookies and storage (agent-browser `cookies get` and the page's own storage) are sealed as the login, with the URL's origin.
 //!
 //! This file is what can be decided without a browser: the session's name, what each of EXT-57's inputs is as
 //! agent-browser's stream input, a frame's size, and the record that goes in the vault.
@@ -94,6 +94,46 @@ pub fn record(origin: &str, state: &str) -> Result<(String, Option<String>)> {
     );
     // the protocol's note is at most 300 characters
     Ok((kept, Some(note.chars().take(NOTE_MAX).collect())))
+}
+
+/// What Save reads from the pane's page in one look: where it is, whether it has loaded, whether a password box still
+/// shows, and the page's own storage.
+pub const PAGE_JS: &str = "(() => { const all = s => Array.from({ length: s.length }, (_, i) => ({ name: s.key(i), \
+value: s.getItem(s.key(i)) })); let local = [], session = []; try { local = all(localStorage); session = \
+all(sessionStorage) } catch (_) {} return { url: location.href, ready: document.readyState, password: \
+[...document.querySelectorAll('input[type=password]')].some(i => i.offsetParent !== null), local, session } })()";
+
+/// Save's check of that look (`page`) against the sign-in's `start`, and the origin and state it seals: the cookies
+/// that go to the page, and its own storage. Not agent-browser's `state save`, which opens every site the sign-in passed
+/// through, one by one, and a sign-in through Google can outlast its 30 s (EXT-232).
+pub fn page_state(start: &str, page: &Value, cookies: &Value) -> Result<(String, String)> {
+    let url = page["url"].as_str().unwrap_or_default();
+    let origin =
+        crate::login::origin_of(url).map_err(|_| anyhow!("the pane isn't on an https site yet: sign in, then Save"))?;
+    let (host, want) = (&origin["https://".len()..], crate::login::origin_of(start).unwrap_or_default());
+    let want = want.trim_start_matches("https://");
+    if site(host) != site(want) {
+        bail!("the pane is on {host}, not {want}: finish signing in there, then Save");
+    }
+    if page["ready"] == "loading" {
+        bail!("the page is still loading: wait for it, then Save");
+    }
+    if page["password"] == true {
+        bail!("the page still asks for a password: sign in, then Save");
+    }
+    let mut origins = vec![];
+    let (local, session) = (page["local"].clone(), page["session"].clone());
+    if [&local, &session].iter().any(|s| s.as_array().is_some_and(|a| !a.is_empty())) {
+        origins.push(json!({"origin": origin, "localStorage": local, "sessionStorage": session}));
+    }
+    let state = json!({"cookies": cookies["cookies"], "origins": origins});
+    Ok((origin, state.to_string()))
+}
+
+/// A host's site, roughly: its last two labels (`app.example.dev` and `auth.example.dev` are one site).
+fn site(host: &str) -> String {
+    let host = host.split(':').next().unwrap_or_default();
+    host.rsplit('.').take(2).collect::<Vec<_>>().join(".")
 }
 
 /// A state with only the cookies that go to `host` (its own, and its parent domains') and `host`'s own storage.
@@ -510,6 +550,30 @@ mod tests {
         let l = crate::login::Login::parse(&value).unwrap();
         assert_eq!(l.how(), crate::login::How::State);
         assert!(l.hidden("STATE") && !l.hidden("URL"));
+    }
+
+    #[test]
+    fn save_reads_the_page_and_refuses_one_still_signing_in() {
+        let start = "https://stage.example.dev/login";
+        let cookies = json!({"cookies": [{"name": "sid", "value": "v", "domain": "stage.example.dev", "path": "/"}]});
+        let page = |url: &str, ready: &str, password: bool| json!({"url": url, "ready": ready, "password": password, "local": [{"name": "t", "value": "1"}], "session": []});
+        let (origin, state) =
+            page_state(start, &page("https://stage.example.dev/home", "complete", false), &cookies).unwrap();
+        assert_eq!(origin, "https://stage.example.dev");
+        let state: Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(state["cookies"], cookies["cookies"]);
+        assert_eq!(
+            state["origins"],
+            json!([{"origin": origin, "localStorage": [{"name": "t", "value": "1"}], "sessionStorage": []}])
+        );
+        // another host of the same site is fine; still interactive (images loading) is fine
+        assert!(page_state(start, &page("https://app.example.dev/", "interactive", false), &cookies).is_ok());
+        let refused = |p: Value| format!("{:#}", page_state(start, &p, &cookies).unwrap_err());
+        assert!(refused(page("https://accounts.google.com/v3/signin/challenge/dp", "complete", false))
+            .contains("not stage.example.dev"));
+        assert!(refused(page("https://stage.example.dev/login", "loading", false)).contains("still loading"));
+        assert!(refused(page("https://stage.example.dev/login", "complete", true)).contains("asks for a password"));
+        assert!(refused(page("about:blank", "complete", false)).contains("isn't on an https site"));
     }
 
     #[test]
