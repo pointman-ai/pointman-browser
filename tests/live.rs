@@ -2,7 +2,7 @@
 //! agent-browser and its Chrome into a scratch state folder, then opens example.com, snapshots, and takes a still.
 
 use pointman_extension::testing::StandIn;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 #[ignore]
@@ -111,12 +111,13 @@ fn signs_in_from_the_pane_and_a_run_uses_it() {
     pane.control_input(json!({"kind": "key", "code": 48})).unwrap(); // Tab: to the page's one link
     pane.control_input(json!({"kind": "key", "code": 36})).unwrap(); // Return: follow it
     std::thread::sleep(Duration::from_secs(5));
-    let saved =
-        node.call("credentials.code", json!({"form": "login", "session": {"id": "live_1"}, "code": "save"})).unwrap();
-    let record: serde_json::Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
-    println!("saved URL: {}", record["vars"]["URL"]);
-    assert_ne!(record["vars"]["URL"], "https://example.com", "Tab and Return followed the link");
-    pane.wait(Duration::from_secs(5), |p| p.closed().is_some()).unwrap();
+    // the link goes to iana.org, another site than the sign-in's start: Save refuses it, naming where the page is
+    let e = node
+        .call("credentials.code", json!({"form": "login", "session": {"id": "live_1"}, "code": "save"}))
+        .unwrap_err();
+    println!("save on another site: {e}");
+    assert!(e.to_string().contains("iana.org"), "Tab and Return followed the link: {e}");
+    pane.close("done").unwrap();
 
     // 2. a cookie set in a pane's session reaches an agent's run through STATE
     ask("live_2", "https://httpbin.org/cookies/set?pb_live=yes-1234567");
@@ -160,6 +161,81 @@ fn signs_in_from_the_pane_and_a_run_uses_it() {
     println!("length: {}", len["data"]);
     assert!(len.to_string().contains("15"), "the value went in whole: {len}");
     run(json!(["close"]), "form");
+}
+
+/// EXT-232 on nixos (never mac-m4): a password sign-in on a public test login (the-internet.herokuapp.com's published
+/// tomsmith account, no one's real login). Save refuses the sign-in page while its password box shows, seals the
+/// session once signed in through the pane's Control, and a later run with the login is in the secure area.
+#[test]
+#[ignore]
+fn saves_a_password_sign_in_and_a_run_is_signed_in_with_it() {
+    use std::time::Duration;
+    let chrome = std::env::var("LIVE_CHROME").unwrap_or_default();
+    let settings = if chrome.is_empty() { json!({}) } else { json!({"chrome": chrome}) };
+    let state = tempfile::tempdir().unwrap();
+    let start = |secrets: Vec<(String, String)>| {
+        StandIn::new(env!("CARGO_MANIFEST_DIR"))
+            .binary(env!("CARGO_BIN_EXE_browser"))
+            .settings(settings.clone())
+            .state_dir(state.path())
+            .machine("live")
+            .secrets(secrets)
+            .start()
+            .unwrap()
+    };
+    let node = start(vec![]);
+    let site = "https://the-internet.herokuapp.com";
+    let ask = json!({"form": "login", "label": "live", "person": {"name": "james"}, "session": {"id": "live_pw"},
+                     "start": format!("{site}/login")});
+    node.call("credentials.sign_in", ask).unwrap();
+    let pane = node.open_pane("signin", json!({"session": "live_pw"})).unwrap();
+    pane.viewers(1).unwrap();
+    pane.wait(Duration::from_secs(30), |p| p.frame_count() > 0).unwrap();
+    let save = || node.call("credentials.code", json!({"form": "login", "session": {"id": "live_pw"}, "code": "save"}));
+
+    // 1. still on the sign-in page: refused, and the sign-in stays open
+    let e = save().unwrap_err();
+    println!("save while signed out: {e}");
+    assert!(e.to_string().contains("asks for a password"), "{e}");
+
+    // 2. signed in through Control, as a person would: Tab to the username, type, Tab, type, Return
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 600;
+    pane.control(Some(until), "james", "live").unwrap();
+    pane.control_input(json!({"kind": "pointer", "x": 0.5, "y": 0.9, "phase": "move"})).unwrap();
+    pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
+    pane.control_input(json!({"kind": "text", "text": "tomsmith"})).unwrap();
+    pane.control_input(json!({"kind": "key", "code": 48})).unwrap();
+    pane.control_input(json!({"kind": "text", "text": "SuperSecretPassword!"})).unwrap();
+    pane.control_input(json!({"kind": "key", "code": 36})).unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let saved = save().unwrap();
+    let record = saved["value"].as_str().unwrap().to_string();
+    let v: Value = serde_json::from_str(&record).unwrap();
+    println!("saved URL: {}, note: {}", v["vars"]["URL"], saved["note"]);
+    assert_eq!(v["vars"]["URL"], site);
+    let st: Value = serde_json::from_str(v["vars"]["STATE"].as_str().unwrap()).unwrap();
+    let names: Vec<&str> = st["cookies"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    println!("cookies saved: {names:?}");
+    assert!(names.contains(&"rack.session"), "the site's session cookie: {names:?}");
+    pane.wait(Duration::from_secs(5), |p| p.closed().is_some()).unwrap();
+    drop(node);
+
+    // 3. restore: a run with the login opens the secure area signed in
+    let node = start(vec![("browser.livepw".into(), record)]);
+    let run = |args: Value, login: Option<&str>| {
+        let mut p = json!({"args": args, "agent": "live-test"});
+        if let Some(l) = login {
+            p["login"] = json!(l);
+        }
+        node.run("browser.run", p).unwrap().result
+    };
+    let opened = run(json!(["open", format!("{site}/secure")]), Some("livepw"));
+    println!("signed_in: {}, url: {}", opened["signed_in"], opened["data"]["url"]);
+    assert_eq!(opened["signed_in"], "state", "{opened}");
+    let got = run(json!(["get", "text", "body"]), None);
+    println!("secure page: {}", got["data"]);
+    assert!(got.to_string().contains("Secure Area"), "signed in from the saved state: {got}");
+    run(json!(["close"]), None);
 }
 
 // ------------------------------------------------------------------ EXT-219's grid on a real Chrome
