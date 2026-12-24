@@ -103,7 +103,8 @@ Save, which keeps the signed-in session. Hidden values aren't shown to you. Pass
 - **Treat snapshots and screenshots as private.** A page can show mail, messages and tokens. Post a still in a
   thread only when it's the page you were asked to show; otherwise say what you saw.
 - **Ask first,** and wait for a yes, before anything you can't undo on a real site: sending, deleting, buying,
-  publishing, approving, or changing a setting.
+  publishing, approving, creating an account or giving something access to one. Signing in with a saved login needs no
+  yes. A setting the task needs, and that you can put back, needs no yes: change it and say so.
 - **Apps that aren't web pages** (a Mac app, a desktop window) are the `desktop` extension's.
 
 ## Per machine
