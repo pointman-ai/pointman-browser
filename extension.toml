@@ -5,7 +5,7 @@
 [extension]
 id = "browser"
 name = "Browser"
-version = "0.2.7"
+version = "0.2.8"
 publisher = "aurelio"
 summary = "Agents drive a headless browser with agent-browser: open pages, read them, click, type and take screenshots."
 node = ">=0.4.0"
@@ -61,7 +61,7 @@ description = "A script (like ~/lane/heavy.sh) with `take <holder> <job>` and `r
 [[commands]]
 kind = "browser.add"
 title = "Add a test login"
-params = { type = "object", properties = { name = { type = "string", description = "What to call it (stagesheep): lowercase letters, digits, . _ -" } } }
+params = { type = "object", properties = { name = { type = "string", description = "What to call it (stagesheep): lowercase letters, digits, - and _" } } }
 slash = "add"
 form = "login"
 summary = "Add a test login: name its values, or sign in yourself in the browser pane"
